@@ -1,5 +1,6 @@
 const { Op } = require("sequelize");
 const Session = require("../models/Session");
+const Account = require("../models/Account");
 const { hashSessionToken } = require("../models/Session");
 const SessionSettings = require("../models/SessionSettings");
 const stateBroadcaster = require("../lib/StateBroadcaster");
@@ -48,6 +49,8 @@ const findActiveSession = async (token) => {
     if (!token) return null;
     const session = await Session.findOne({ where: { tokenHash: hashSessionToken(token) } });
     if (!session) return null;
+    const account = await Account.findByPk(session.accountId, { attributes: ["scimDisabled"] });
+    if (!account || account.scimDisabled) return null;
 
     const expiry = expiryOf(session, await getSessionSettings());
     if (expiry !== null && expiry <= Date.now()) {

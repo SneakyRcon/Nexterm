@@ -105,7 +105,7 @@ module.exports.generateAuthenticationOptions = async (req, username, origin) => 
 
     if (username) {
         const account = await Account.findOne({ where: { username } });
-        if (!account) return { code: 201, message: "Account not found" };
+        if (!account || account.scimDisabled) return { code: 201, message: "Account not found" };
         accountId = account.id;
 
         const passkeys = await Passkey.findAll({ where: { accountId: account.id } });
@@ -135,7 +135,7 @@ module.exports.verifyAuthentication = async (req, response, user, origin) => {
         if (!passkey) return { code: 305, message: "Passkey not found" };
 
         const account = await Account.findByPk(passkey.accountId);
-        if (!account) return { code: 102, message: "Account not found" };
+        if (!account || account.scimDisabled) return { code: 102, message: "Account not found" };
 
         const clientData = JSON.parse(Buffer.from(response.response.clientDataJSON, 'base64url').toString());
         const challengeEntry = consumeChallenge(clientData.challenge);

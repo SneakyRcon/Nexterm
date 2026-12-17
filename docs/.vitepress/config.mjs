@@ -64,6 +64,7 @@ export default defineConfig({
                         items: [
                             { text: "OIDC / SSO", link: "/oidc" },
                             { text: "LDAP", link: "/ldap" },
+                            { text: "SCIM Provisioning", link: "/scim" },
                         ],
                     },
                     {

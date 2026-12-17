@@ -64,6 +64,8 @@ module.exports = db.define("accounts", {
         type: Sequelize.BOOLEAN,
         defaultValue: false,
     },
+    scimManaged: { type: Sequelize.BOOLEAN, defaultValue: false },
+    scimDisabled: { type: Sequelize.BOOLEAN, defaultValue: false },
     demoExpiresAt: {
         type: Sequelize.DATE,
         allowNull: true,

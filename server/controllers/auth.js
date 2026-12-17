@@ -28,7 +28,7 @@ module.exports.login = async (configuration, user) => {
     const account = await Account.findOne({ where: { username: configuration.username } });
 
     // Check if account exists
-    if (account === null)
+    if (!account || account.scimManaged || account.scimDisabled)
         return { code: 201, message: "Username or password incorrect" };
 
     // Check if password is correct

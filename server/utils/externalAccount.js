@@ -2,6 +2,7 @@ const crypto = require("crypto");
 const { verifyTotpCode } = require("./totp");
 const { genSalt, hash } = require("bcrypt");
 const Account = require("../models/Account");
+const { loadConfig } = require("./scimConfig");
 
 const LINK_CONFLICT = {
     code: 204,
@@ -10,10 +11,18 @@ const LINK_CONFLICT = {
 
 const findExternalAccount = async ({ provider, externalId, username }) => {
     const linked = await Account.findOne({ where: { externalProvider: provider, externalId } });
-    if (linked) return { account: linked, action: "login" };
+    if (linked) return linked.scimDisabled
+        ? { account: null, action: "conflict" } : { account: linked, action: "login" };
 
     const existing = await Account.findOne({ where: { username } });
     if (!existing) return { account: null, action: "create" };
+    if (existing.scimManaged) {
+        const config = loadConfig();
+        if (!existing.scimDisabled && !existing.externalProvider && existing.username === username
+            && config?.accountProvider === provider)
+            return { account: existing, action: "link" };
+        return { account: null, action: "conflict" };
+    }
     if (!existing.externalProvider && existing.allowExternalLink) return { account: existing, action: "link" };
     return { account: null, action: "conflict" };
 };
@@ -33,7 +42,16 @@ const applyExternalAccount = async (plan, { provider, externalId, username, firs
     }
 
     const link = plan.action === "link" ? { externalProvider: provider, externalId, allowExternalLink: false } : {};
-    await Account.update({ ...names, ...link }, { where: { id: plan.account.id } });
+    const where = { id: plan.account.id, scimDisabled: false };
+    if (plan.action === "link") {
+        Object.assign(where, { externalProvider: null, externalId: null });
+        if (plan.account.scimManaged) where.username = username;
+    }
+    const values = { ...(plan.account.scimManaged ? {} : names), ...link };
+    if (Object.keys(values).length) {
+        const [updated] = await Account.update(values, { where });
+        if (!updated) throw new Error("External account is no longer available for linking");
+    }
     return Account.findByPk(plan.account.id);
 };
 

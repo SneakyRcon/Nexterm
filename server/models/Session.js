@@ -1,5 +1,6 @@
 const Sequelize = require("sequelize");
 const db = require("../utils/database");
+const Account = require("./Account");
 const crypto = require("crypto");
 
 const hashSessionToken = (token) => crypto.createHash("sha256").update(String(token)).digest("hex");
@@ -57,6 +58,10 @@ module.exports = db.define("sessions", {
     createdAt: false,
     updatedAt: false,
     hooks: {
+        beforeCreate: async (session, { transaction }) => {
+            const account = await Account.findByPk(session.accountId, { transaction, attributes: ["scimDisabled"] });
+            if (!account || account.scimDisabled) throw new Error("Account is unavailable");
+        },
         beforeValidate: (session) => {
             if (session.tokenHash) return;
             const token = crypto.randomBytes(48).toString("hex");

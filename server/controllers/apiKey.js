@@ -83,7 +83,7 @@ const validateApiKey = async (token) => {
     }
 
     const account = await Account.findByPk(key.accountId);
-    if (!account) return null;
+    if (!account || account.scimDisabled) return null;
 
     await ApiKey.update({ lastUsedAt: new Date() }, { where: { id: key.id } });
 

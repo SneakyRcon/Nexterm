@@ -601,6 +601,14 @@ module.exports.disconnectOrganizationViewers = (organizationId, accountId = null
     return disconnected;
 };
 
+module.exports.disconnectAccountParticipants = accountId => {
+    for (const session of sessions.values()) {
+        for (const [ws, participant] of session.participants) {
+            if (participant.accountId === Number(accountId)) ws.close(4010, "Account disabled");
+        }
+    }
+};
+
 module.exports.getByShareId = (shareId) => {
     const sessionId = shareIndex.get(shareId);
     return sessionId ? module.exports.get(sessionId) : null;
