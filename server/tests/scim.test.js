@@ -369,15 +369,22 @@ test("SCIM Users and Groups lifecycle over the application routes", async t => {
 
     await t.test("admin settings use the shared database, preserve existing setup, and rotate tokens live", async () => {
         const path = "/auth/scim/settings";
-        const admin = await Account.create({
+        const admin = await Account.findOne({ where: { username: "local-admin" } });
+        const adminRole = await require("../models/PermissionGroup").findOne({ where: { isAdmin: true } });
+        await require("../models/GroupMember").findOrCreate({ where: { accountId: admin.id, groupId: adminRole.id } });
+        const delegate = await Account.create({
             username: "settings-admin@example.test", password: await hash(password, 4), firstName: "Settings", lastName: "Admin",
+        });
+        const delegated = await Session.create({ accountId: delegate.id, ip: "-", userAgent: "-" });
+        const impersonated = await Session.create({
+            accountId: admin.id, ip: "Admin", userAgent: "-", expiresAt: new Date(Date.now() + 3600000),
         });
         const adminSession = await Session.create({ accountId: admin.id, ip: "-", userAgent: "-" });
         const regularSession = await Session.create({ accountId: account.id, ip: "-", userAgent: "-" });
         const api = (opts = {}) => request(path, { auth: adminSession.token, api: true, ...opts });
         const save = data => api({ method: "PATCH", data });
         await require("../models/AccountPermission").create({
-            accountId: admin.id, permission: require("../permissions/registry").Permission.SETTINGS_AUTH_PROVIDERS, value: "allow",
+            accountId: delegate.id, permission: require("../permissions/registry").Permission.SETTINGS_AUTH_PROVIDERS, value: "allow",
         });
         await require("../models/OIDCProvider").create({
             name: "Test OIDC", issuer, clientId: "test", redirectUri: "https://nexterm.example.test/api/auth/oidc/callback",
@@ -391,7 +398,12 @@ test("SCIM Users and Groups lifecycle over the application routes", async t => {
         assert.equal((await api({ auth: regularSession.token, method: "PATCH", data: { enabled: false } })).status, 403);
         assert.equal((await api({ auth: token })).status, 401);
         const key = await createApiKey(admin.id, { name: "settings check" });
-        assert.equal((await api({ auth: key.token, method: "PATCH", data: { enabled: false } })).status, 403);
+        for (const auth of [delegated.token, impersonated.token, key.token]) {
+            assert.equal((await api({ auth })).status, 403);
+            assert.equal((await api({ auth, method: "PATCH", data: { enabled: false } })).status, 403);
+            const providerList = await request("/auth/providers/admin", { auth, api: true });
+            assert.equal(providerList.body.scimSupported, false);
+        }
         assert.equal((await save({ token: "short" })).status, 400);
         assert.equal((await save({ token: token + "\n" })).status, 400);
         assert.equal((await save({ baseUrl: "https://nexterm.example.test/not-scim" })).status, 400);
@@ -470,7 +482,7 @@ test("SCIM Users and Groups lifecycle over the application routes", async t => {
         const local = await Account.findOne({ where: { username: "local-admin" } });
         const adminRole = await PermissionGroup.findOne({ where: { isAdmin: true } });
         const defaultRole = await PermissionGroup.findOne({ where: { isDefault: true } });
-        await GroupMember.create({ accountId: local.id, groupId: adminRole.id });
+        await GroupMember.findOrCreate({ where: { accountId: local.id, groupId: adminRole.id } });
         const localSession = await Session.create({ accountId: local.id, ip: "-", userAgent: "-" });
         const localAuth = { api: true, auth: localSession.token };
         const mappingRequest = (opts = {}) => request(mappingPath, { ...localAuth, ...opts });
@@ -506,6 +518,7 @@ test("SCIM Users and Groups lifecycle over the application routes", async t => {
         const secondGrant = { ...firstGrant, scimGroupId: second.id };
         const originalAdminCount = await countAdmins();
         const canManage = () => request("/auth/providers/admin", { api: true, auth: personSession.token });
+        const scimSettingsAccess = () => request("/auth/scim/settings", { api: true, auth: personSession.token });
         assert.equal((await update("/Users/" + person.id, { op: "add", path: "roles", value: [{ value: "Administrator" }] })).status, 200);
         assert.equal((await canManage()).status, 403);
         assert.equal((await save([{ ...firstGrant, scimGroupId: person.id }])).status, 400);
@@ -517,6 +530,7 @@ test("SCIM Users and Groups lifecycle over the application routes", async t => {
         assert.equal((await canManage()).status, 200);
         assert.equal((await getSystemPermissions(String(personId))).isAdmin, true);
         assert.equal((await canManage()).body.scimGroupMappingsSupported, false);
+        assert.equal((await scimSettingsAccess()).status, 403);
         assert.equal((await mappingRequest({ auth: personSession.token })).status, 403);
         assert.equal((await countAdmins()), originalAdminCount);
         assert.equal(await GroupMember.count({ where: { accountId: personId } }), 0);

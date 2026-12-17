@@ -4,6 +4,8 @@ Use SCIM to push user lifecycle updates to Nexterm from an identity provider. Co
 
 ## Enable it
 
+Managing SCIM settings, including token rotation, requires a direct session for a manually assigned Nexterm administrator. Delegated authentication settings access does not include SCIM provisioning.
+
 1. Finish Nexterm's initial administrator setup. In **Settings → Authentication**, configure an external OIDC provider and turn on **Require SCIM provisioning** in its advanced settings before allowing users to sign in. Enable the provider, then open **SCIM provisioning**.
 2. Select the OIDC provider and enter the SCIM endpoint, for example `https://nexterm.example.com/api/scim/v2`. Generate a dedicated token or enter one from your secret manager. Copy the token before saving; Nexterm stores only its hash and cannot display it again.
 3. Enable provisioning and save. Changes apply immediately. Turning provisioning off closes the SCIM endpoint without disabling existing users, changing their sign-in policy, or deleting data. The selected issuer is fixed once saved to preserve the account links. Replacing the bearer token invalidates the old one.
