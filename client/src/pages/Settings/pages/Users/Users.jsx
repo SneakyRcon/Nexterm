@@ -138,20 +138,24 @@ export const Users = () => {
             label: t("settings.users.table.user"),
             icon: mdiAccountCircleOutline,
             className: "user-cell-wrapper",
-            render: (currentUser) => (
-                <div className="user-cell">
-                    <LetterAvatar user={currentUser} size="md" showTooltip={false} />
-                    <div className="user-info">
-                        {getFullName(currentUser) && <span className="name">{getFullName(currentUser)}</span>}
-                        <div className="user-handle">
-                            <span className="username">@{currentUser.username}</span>
-                            {!!currentUser.scimManaged && (
-                                <span className="scim-managed-badge">{t("settings.users.scimManaged")}</span>
-                            )}
+            render: (currentUser) => {
+                const name = getFullName(currentUser);
+                const username = <span className="username">@{currentUser.username}</span>;
+                return (
+                    <div className="user-cell">
+                        <LetterAvatar user={currentUser} size="md" showTooltip={false} />
+                        <div className="user-info">
+                            <div className="user-name-line">
+                                {name ? <span className="name">{name}</span> : username}
+                                {!!currentUser.scimManaged && (
+                                    <span className="scim-managed-badge" title={t("settings.users.scimManaged")}>SCIM</span>
+                                )}
+                            </div>
+                            {name && username}
                         </div>
                     </div>
-                </div>
-            ),
+                );
+            },
         },
         {
             key: "groups",
