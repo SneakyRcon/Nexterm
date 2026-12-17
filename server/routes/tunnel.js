@@ -75,6 +75,8 @@ module.exports = async (ws, req) => {
         dataSocketPromise.catch(() => {});
         await controlPlane.openSession(sessionId, SessionType.Tunnel, host, port, { ...params, ...trust.params }, jumpHosts);
         dataSocket = await dataSocketPromise;
+        // An account can be deprovisioned while the engine is still opening the tunnel.
+        if (ws.readyState !== ws.OPEN) return cleanup();
 
         logger.info(`Tunnel established`, { user: user.username, server: entry.name, remoteHost, remotePort });
         ws.send(JSON.stringify({ type: "ready" }));

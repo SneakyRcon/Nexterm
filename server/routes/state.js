@@ -14,7 +14,8 @@ module.exports = async (ws, req) => {
     await Session.update({ lastActivity: new Date() }, { where: { id: session.id } });
 
     const user = await Account.findByPk(session.accountId);
-    if (!user) return ws.close(4004, "Account not found");
+    if (!user || user.scimDisabled || user.scimRevision !== session.scimRevision)
+        return ws.close(4004, "Account not available");
     if (isGuestExpired(user)) return ws.close(4003, "Your demo session has expired");
 
     const conn = { ws, tabId: tabId || null, browserId: browserId || null, sessionId: session.id };

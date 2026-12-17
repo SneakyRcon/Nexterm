@@ -10,6 +10,7 @@ import { mdiPencil, mdiPlus, mdiTrashCan, mdiLock, mdiServer } from "@mdi/js";
 import ProviderDialog from "./components/ProviderDialog";
 import LDAPProviderDialog from "./components/LDAPProviderDialog";
 import SessionLimits from "./components/SessionLimits";
+import { ScimSettings } from "./components/ScimSettings/ScimSettings.jsx";
 import { ActionConfirmDialog } from "@/common/components/ActionConfirmDialog/ActionConfirmDialog.jsx";
 import { useToast } from "@/common/contexts/ToastContext.jsx";
 import { SettingsHeading } from "@/common/components/SettingsDialog/SettingsHeading.jsx";
@@ -19,6 +20,7 @@ export const Authentication = () => {
     const { sendToast } = useToast();
     const [providers, setProviders] = useState([]);
     const [ldapProviders, setLdapProviders] = useState([]);
+    const [scimSupported, setScimSupported] = useState(false);
     const [createDialogOpen, setCreateDialogOpen] = useState(false);
     const [ldapDialogOpen, setLdapDialogOpen] = useState(false);
     const [editProvider, setEditProvider] = useState(null);
@@ -32,6 +34,7 @@ export const Authentication = () => {
             const response = await getRequest("auth/providers/admin");
             setProviders(response.oidc || []);
             setLdapProviders(response.ldap || []);
+            setScimSupported(response.scimSupported === true);
         } catch (error) {
             console.error("Error loading providers:", error);
         }
@@ -200,6 +203,7 @@ export const Authentication = () => {
                 ))}
             </div>
 
+            {scimSupported && <ScimSettings providers={providers} />}
             <SessionLimits />
 
             <ProviderDialog open={createDialogOpen} provider={editProvider}

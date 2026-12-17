@@ -2,7 +2,8 @@ const crypto = require("crypto");
 const { verifyTotpCode } = require("./totp");
 const { genSalt, hash } = require("bcrypt");
 const Account = require("../models/Account");
-const { loadConfig } = require("./scimConfig");
+const { resolveSettings } = require("../controllers/scimSettings");
+const ScimResource = require("../models/ScimResource");
 
 const LINK_CONFLICT = {
     code: 204,
@@ -10,21 +11,31 @@ const LINK_CONFLICT = {
 };
 
 const findExternalAccount = async ({ provider, externalId, username }) => {
+    const denied = { account: null, action: "conflict" };
+    const fromScimIssuer = provider.startsWith("oidc:") && (await resolveSettings())?.accountProvider === provider;
     const linked = await Account.findOne({ where: { externalProvider: provider, externalId } });
-    if (linked) return linked.scimDisabled
-        ? { account: null, action: "conflict" } : { account: linked, action: "login" };
+    if (linked && !linked.scimManaged) return { account: linked, action: "login" };
+
+    if (fromScimIssuer && externalId) {
+        // Authentik's default SCIM externalId and its default OIDC subject are both User.uid.
+        const resource = await ScimResource.findOne({ where: { type: "User", externalId } });
+        if (resource && resource.externalId === externalId) {
+            if (resource.deleted) return denied;
+            const account = await Account.findByPk(resource.accountId);
+            if (!account?.scimManaged || account.scimDisabled) return denied;
+            if (!account.externalProvider) return { account, action: "link" };
+            return account.externalProvider === provider && account.externalId === externalId
+                ? { account, action: "login" } : denied;
+        }
+    }
+
+    if (linked) return denied;
 
     const existing = await Account.findOne({ where: { username } });
-    if (!existing) return { account: null, action: "create" };
-    if (existing.scimManaged) {
-        const config = loadConfig();
-        if (!existing.scimDisabled && !existing.externalProvider && existing.username === username
-            && config?.accountProvider === provider)
-            return { account: existing, action: "link" };
-        return { account: null, action: "conflict" };
-    }
-    if (!existing.externalProvider && existing.allowExternalLink) return { account: existing, action: "link" };
-    return { account: null, action: "conflict" };
+    if (!existing) return fromScimIssuer ? denied : { account: null, action: "create" };
+    if (!existing.scimManaged && !existing.externalProvider && existing.allowExternalLink)
+        return { account: existing, action: "link" };
+    return denied;
 };
 
 const verifyTotp = (account, code) => {
@@ -45,7 +56,7 @@ const applyExternalAccount = async (plan, { provider, externalId, username, firs
     const where = { id: plan.account.id, scimDisabled: false };
     if (plan.action === "link") {
         Object.assign(where, { externalProvider: null, externalId: null });
-        if (plan.account.scimManaged) where.username = username;
+        if (plan.account.scimManaged) where.scimManaged = true;
     }
     const values = { ...(plan.account.scimManaged ? {} : names), ...link };
     if (Object.keys(values).length) {

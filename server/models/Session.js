@@ -53,14 +53,16 @@ module.exports = db.define("sessions", {
         type: Sequelize.STRING,
         allowNull: true,
     },
+    scimRevision: { type: Sequelize.INTEGER, defaultValue: 0 },
 }, {
     freezeTableName: true,
     createdAt: false,
     updatedAt: false,
     hooks: {
         beforeCreate: async (session, { transaction }) => {
-            const account = await Account.findByPk(session.accountId, { transaction, attributes: ["scimDisabled"] });
+            const account = await Account.findByPk(session.accountId, { transaction, attributes: ["scimDisabled", "scimRevision"] });
             if (!account || account.scimDisabled) throw new Error("Account is unavailable");
+            session.setDataValue("scimRevision", account.scimRevision);
         },
         beforeValidate: (session) => {
             if (session.tokenHash) return;

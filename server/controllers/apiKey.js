@@ -40,6 +40,8 @@ const createApiKey = async (accountId, { name, expiresAt = null }) => {
             return { code: 400, message: "Expiration date must be in the future" };
     }
 
+    const account = await Account.findByPk(accountId, { attributes: ["scimDisabled", "scimRevision"] });
+    if (!account || account.scimDisabled) return { code: 403, message: "Account is unavailable" };
     const token = generateToken();
     const tokenHash = hashToken(token);
     const prefix = `${token.slice(0, TOKEN_PREFIX.length + 6)}…`;
@@ -50,6 +52,7 @@ const createApiKey = async (accountId, { name, expiresAt = null }) => {
         tokenHash,
         prefix,
         expiresAt: parsedExpiry,
+        scimRevision: account.scimRevision,
     });
 
     logger.system("API key created", { accountId, apiKeyId: record.id, name: record.name });
@@ -83,7 +86,7 @@ const validateApiKey = async (token) => {
     }
 
     const account = await Account.findByPk(key.accountId);
-    if (!account || account.scimDisabled) return null;
+    if (!account || account.scimDisabled || account.scimRevision !== key.scimRevision) return null;
 
     await ApiKey.update({ lastUsedAt: new Date() }, { where: { id: key.id } });
 

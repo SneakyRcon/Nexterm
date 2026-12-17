@@ -49,8 +49,8 @@ const findActiveSession = async (token) => {
     if (!token) return null;
     const session = await Session.findOne({ where: { tokenHash: hashSessionToken(token) } });
     if (!session) return null;
-    const account = await Account.findByPk(session.accountId, { attributes: ["scimDisabled"] });
-    if (!account || account.scimDisabled) return null;
+    const account = await Account.findByPk(session.accountId, { attributes: ["scimDisabled", "scimRevision"] });
+    if (!account || account.scimDisabled || account.scimRevision !== session.scimRevision) return null;
 
     const expiry = expiryOf(session, await getSessionSettings());
     if (expiry !== null && expiry <= Date.now()) {

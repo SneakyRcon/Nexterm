@@ -100,6 +100,9 @@ db.authenticate()
         const migrationRunner = new MigrationRunner();
         await migrationRunner.runMigrations();
 
+        // Validate legacy provisioning settings before accepting requests.
+        await require("./controllers/scimSettings").resolveSettings();
+
         await ensureInternalProvider();
 
         if (isDemoMode()) {

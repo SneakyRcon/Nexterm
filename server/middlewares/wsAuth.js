@@ -9,6 +9,7 @@ const { getOrganizationAuditSettingsInternal } = require("../controllers/audit")
 const { resolveIdentity } = require("../utils/identityResolver");
 const { applyEffectiveEntryConfig } = require("../utils/folderInheritance");
 const { isGuestExpired } = require("../utils/demoMode");
+const { trackScimSocket } = require("../utils/scimSockets");
 
 const SHARED_ENTRY_ATTRIBUTES = ["id", "type", "config", "folderId", "organizationId", "accountId", "integrationId"];
 
@@ -21,8 +22,10 @@ const authenticateToken = async (ws, sessionToken) => {
     await Session.update({ lastActivity: new Date() }, { where: { id: session.id } });
 
     const user = await Account.findByPk(session.accountId);
-    if (!user) return ws.close(4004, "The token is not valid"), null;
+    if (!user || user.scimDisabled || user.scimRevision !== session.scimRevision)
+        return ws.close(4004, "The token is not valid"), null;
     if (isGuestExpired(user)) return ws.close(4003, "Your demo session has expired"), null;
+    if (user.scimManaged) trackScimSocket(user.id, ws);
 
     return { session, user };
 };

@@ -8,9 +8,10 @@ const Session = require("../models/Session");
 const ScimResource = require("../models/ScimResource");
 const stateBroadcaster = require("../lib/StateBroadcaster");
 const sessionManager = require("../lib/SessionManager");
+const { disconnectScimSockets } = require("../utils/scimSockets");
 const logger = require("../utils/logger");
 const {
-    definitions, asAttributes, validate, parseFilter, patch, invalid, conflict, notFound, uid,
+    definitions, asAttributes, validate, parseFilter, patch, invalid, conflict, notFound, uid, ScimError,
 } = require("../utils/scimProtocol");
 
 const transactionOptions = () => db.getDialect() === "sqlite" ? { type: Transaction.TYPES.IMMEDIATE } : {};
@@ -38,15 +39,42 @@ const find = async (type, id, transaction) => {
     return row;
 };
 
+const groupsWithVisibleMembers = async (rows, transaction) => {
+    const ids = [...new Set(rows.flatMap(row => asAttributes(row).members.map(member => member.value)))];
+    const visible = new Set();
+    for (let i = 0; i < ids.length; i += 250) {
+        const batch = await ScimResource.findAll({
+            attributes: ["id"], where: { type: "User", deleted: false, id: ids.slice(i, i + 250) }, transaction,
+        });
+        for (const user of batch) visible.add(user.id);
+    }
+    return rows.map(row => {
+        const attrs = asAttributes(row);
+        return { ...row, attributes: { ...attrs, members: attrs.members.filter(member => visible.has(member.value)) } };
+    });
+};
+
+const get = async (type, id) => {
+    const row = await find(type, id);
+    return type === "Group" ? (await groupsWithVisibleMembers([row]))[0] : row;
+};
+
 const getList = async (type, query = {}) => {
     const startIndex = boundedInt(query.startIndex, 1, 1, 2147483647);
     const count = boundedInt(query.count, 100, 0, 100);
-    const where = { type, deleted: false, ...parseFilter(type, query.filter) };
+    const filter = parseFilter(type, query.filter);
+    const where = { type, deleted: false };
+    if (filter) where[Op.or] = filter.map(clause => ({
+        [Op.and]: clause.map(({ column, value }) => column === "externalId" ? {
+            // Use the ordinary index, then check bytes even on case-insensitive MySQL.
+            [Op.and]: [{ externalId: value }, sqlWhere(fn("HEX", col("externalId")), Buffer.from(value).toString("hex").toUpperCase())],
+        } : { [column]: value }),
+    }));
     const total = await ScimResource.count({ where });
     const rows = count === 0 || startIndex > total ? [] : await ScimResource.findAll({
         where, limit: count, offset: startIndex - 1, order: [["id", "ASC"]],
     });
-    return { rows, total, startIndex };
+    return { rows: type === "Group" ? await groupsWithVisibleMembers(rows) : rows, total, startIndex };
 };
 
 const accountAttributes = data => ({
@@ -88,6 +116,8 @@ const endAccess = async (accountId, transaction) => {
 
 const disconnect = async (accountId, sessions) => {
     for (const id of sessions) stateBroadcaster.forceLogoutSession(id);
+    stateBroadcaster.forceLogout(accountId);
+    disconnectScimSockets(accountId);
     sessionManager.disconnectAccountParticipants(accountId);
     await sessionManager.removeAllByAccountId(accountId);
 };
@@ -98,6 +128,15 @@ const create = async (type, body) => {
     const password = type === "User" ? await hash(randomBytes(32).toString("hex"), 10) : null;
     const candidate = resourceFields(type, data);
     return write(async transaction => {
+        // Nexterm treats its first account as the setup admin. SCIM must never create that account.
+        if (type === "User" && !await Account.count({ transaction }))
+            throw new ScimError(409, "Complete Nexterm's initial administrator setup before provisioning users");
+        const sameName = await ScimResource.findOne({
+            where: { type, nameKey: candidate.nameKey }, transaction, lock: transaction.LOCK.UPDATE,
+        });
+        // On 409 Authentik may auto-adopt the matching username. A different stable identity must never be adopted.
+        if (sameName && sameName.externalId !== candidate.externalId)
+            throw invalid(`${definitions[type].name} belongs to a different directory identity`);
         if (type === "Group") {
             await ensureGroupMembers(data, transaction);
             return ScimResource.create({ id: randomUUID(), type, ...candidate }, { transaction });
@@ -110,7 +149,8 @@ const create = async (type, body) => {
         const accountId = previous?.accountId ?? null;
         await ensureAccountNameAvailable(data.userName, accountId, transaction);
         if (previous) {
-            await Account.update(accountAttributes(data), { where: { id: accountId, scimManaged: true }, transaction });
+            await Account.update({ ...accountAttributes(data), scimRevision: db.literal("scimRevision + 1") },
+                { where: { id: accountId, scimManaged: true }, transaction });
             await ScimResource.update({ ...candidate, deleted: false }, { where: { id: previous.id }, transaction });
             return find(type, previous.id, transaction);
         }
@@ -124,8 +164,8 @@ const create = async (type, body) => {
 const update = async (type, id, body, isPatch) => {
     const result = await write(async transaction => {
         const row = await find(type, id, transaction);
-        const current = asAttributes(row);
-        const data = isPatch ? patch(type, current, body, row.id) : validate(type, body, row.id);
+        const current = asAttributes(type === "Group" ? (await groupsWithVisibleMembers([row], transaction))[0] : row);
+        const data = isPatch ? await patch(type, current, body, row.id) : validate(type, body, row.id);
         // Clients may omit the optional active attribute on PUT. Only an explicit true can reactivate an account.
         if (type === "User" && !isPatch && !Object.keys(body).some(key => key.toLowerCase() === "active"))
             data.active = current.active;
@@ -136,7 +176,9 @@ const update = async (type, id, body, isPatch) => {
         let sessions = null;
         if (type === "User") {
             await ensureAccountNameAvailable(data.userName, row.accountId, transaction);
-            await Account.update(accountAttributes(data), { where: { id: row.accountId, scimManaged: true }, transaction });
+            const accountChanges = accountAttributes(data);
+            if (data.active !== current.active) accountChanges.scimRevision = db.literal("scimRevision + 1");
+            await Account.update(accountChanges, { where: { id: row.accountId, scimManaged: true }, transaction });
             if (!data.active) sessions = await endAccess(row.accountId, transaction);
         }
         await ScimResource.update(resourceFields(type, data), { where: { id: row.id }, transaction });
@@ -153,7 +195,8 @@ const remove = async (type, id) => {
             await ScimResource.destroy({ where: { id: row.id }, transaction });
             return null;
         }
-        await Account.update({ scimDisabled: true }, { where: { id: row.accountId, scimManaged: true }, transaction });
+        await Account.update({ scimDisabled: true, scimRevision: db.literal("scimRevision + 1") },
+            { where: { id: row.accountId, scimManaged: true }, transaction });
         const sessions = await endAccess(row.accountId, transaction);
         await ScimResource.update({ deleted: true }, { where: { id: row.id }, transaction });
         // Remove SCIM group references, without modifying manual or OIDC authorization.
@@ -174,4 +217,4 @@ const remove = async (type, id) => {
 
 const reportError = error => logger.error("SCIM request failed", { type: error.name });
 
-module.exports = { find, getList, create, update, remove, reportError };
+module.exports = { get, getList, create, update, remove, reportError };

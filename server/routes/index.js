@@ -6,7 +6,7 @@ const { Permission } = require("../permissions/registry");
 module.exports = (app) => {
     app.use("/api/transfers", require("./transfer"));
     app.use("/api/poll", require("./poll"));
-    app.use("/api/scim/v2", require("./scim")(require("../utils/scimConfig").loadConfig()));
+    app.use("/api/scim/v2", require("./scim"));
     app.use(express.json());
 
     app.use("/api/service", require("./service"));

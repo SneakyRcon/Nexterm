@@ -36,6 +36,45 @@ app.patch("/sessions/settings", authenticate, requirePermission(Permission.SETTI
     res.json(await updateSessionSettings(req.body));
 });
 
+const scimSettings = require("../controllers/scimSettings");
+const { tokenPattern } = require("../utils/scimConfig");
+const { isDemoMode } = require("../utils/demoMode");
+
+const scimAdmin = [
+    authenticate,
+    requirePermission(Permission.SETTINGS_AUTH_PROVIDERS),
+    (_req, res, next) => {
+        res.set("Cache-Control", "no-store");
+        if (isDemoMode()) return res.status(403).json({ code: 403, message: "SCIM settings are unavailable in demo mode." });
+        next();
+    },
+];
+
+app.get("/scim/settings", ...scimAdmin, route({
+    summary: "Get inbound SCIM settings",
+    description: "Returns the provisioning configuration without the bearer token.",
+    tag: "Auth providers",
+}), async (_req, res) => res.json(scimSettings.summarize(await scimSettings.resolveSettings())));
+
+app.patch("/scim/settings", ...scimAdmin, route({
+    summary: "Update inbound SCIM settings",
+    description: "Saves the provisioning configuration. An omitted token preserves the current credential.",
+    tag: "Auth providers",
+    body: Joi.object({
+        enabled: Joi.boolean(),
+        baseUrl: Joi.string().max(2048),
+        issuer: Joi.string().max(255),
+        token: Joi.string().pattern(tokenPattern).messages({
+            "string.pattern.base": "The bearer token must contain 32–512 non-whitespace ASCII characters.",
+        }),
+    }).min(1),
+}), async (req, res) => {
+    if (req.apiKey) return res.status(403).json({ message: "Sign in to change SCIM settings." });
+    const result = await scimSettings.update(req.body);
+    if (result.code) return res.status(result.code).json({ message: result.message });
+    res.json(result);
+});
+
 app.get("/providers", route({
     summary: "List public auth providers",
     description: "Retrieves all authentication providers for the login dialog. Returns enabled OIDC and LDAP providers along with internal auth status.",
@@ -60,7 +99,7 @@ app.get("/providers/admin", authenticate, requirePermission(Permission.SETTINGS_
             oidc.listProviders(false),
             ldap.listProviders(false),
         ]);
-        res.json({ oidc: oidcProviders, ldap: ldapProviders });
+        res.json({ oidc: oidcProviders, ldap: ldapProviders, scimSupported: !isDemoMode() });
     } catch (error) {
         res.status(500).json({ message: "Internal server error" });
     }

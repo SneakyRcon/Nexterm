@@ -70,6 +70,7 @@ module.exports = db.define("accounts", {
         type: Sequelize.DATE,
         allowNull: true,
     },
+    scimRevision: { type: Sequelize.INTEGER, defaultValue: 0 },
 }, {
     freezeTableName: true, 
     createdAt: false, 

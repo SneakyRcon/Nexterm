@@ -1,5 +1,5 @@
 const assert = require("node:assert/strict");
-const { randomBytes } = require("node:crypto");
+const { randomBytes, createHash } = require("node:crypto");
 const { mkdtemp, rm } = require("node:fs/promises");
 const { tmpdir } = require("node:os");
 const { join } = require("node:path");
@@ -10,6 +10,7 @@ const { hash } = require("bcrypt");
 
 const USER = "urn:ietf:params:scim:schemas:core:2.0:User";
 const GROUP = "urn:ietf:params:scim:schemas:core:2.0:Group";
+const ENTERPRISE = "urn:ietf:params:scim:schemas:extension:enterprise:2.0:User";
 const PATCH = "urn:ietf:params:scim:api:messages:2.0:PatchOp";
 const token = randomBytes(32).toString("hex");
 const issuer = "https://idp.example.test/application/o/nexterm/";
@@ -22,6 +23,8 @@ test("SCIM is opt-in and HTTPS-only off loopback", () => {
     assert.throws(() => loadConfig({ SCIM_TOKEN: "short" }), /SCIM_TOKEN/);
     assert.throws(() => loadConfig({ SCIM_TOKEN: token, SCIM_BASE_URL: "http://nexterm.example.test" }), /HTTPS/);
     assert.throws(() => loadConfig({ SCIM_TOKEN: token, SCIM_BASE_URL: baseUrl }), /SCIM_OIDC_ISSUER/);
+    const bare = "https://idp.example.test";
+    assert.equal(loadConfig({ SCIM_TOKEN: token, SCIM_BASE_URL: baseUrl, SCIM_OIDC_ISSUER: bare }).accountProvider, "oidc:" + bare);
 });
 
 test("SCIM Users and Groups lifecycle over the application routes", async t => {
@@ -50,11 +53,9 @@ test("SCIM Users and Groups lifecycle over the application routes", async t => {
     const MigrationRunner = require("../utils/migrationRunner");
     const oldMigration = new MigrationRunner();
     const migrationFiles = await oldMigration.getMigrationFiles();
-    oldMigration.getMigrationFiles = async () => migrationFiles.filter(name => !name.startsWith("0056-"));
+    oldMigration.getMigrationFiles = async () => migrationFiles.filter(name => !/^005[678]-/.test(name));
     await oldMigration.runMigrations();
     const password = "local-test-password";
-    await db.getQueryInterface().bulkInsert("accounts",
-        [{ username: "local-admin", firstName: "Local", lastName: "Admin", password: await hash(password, 4) }]);
     await new MigrationRunner().runMigrations();
 
     const Account = require("../models/Account");
@@ -87,7 +88,7 @@ test("SCIM Users and Groups lifecycle over the application routes", async t => {
     const create = (userName, externalId) => request("/Users", { method: "POST", data: user(userName, externalId) });
     const update = (path, ...Operations) => request(path, { method: "PATCH", data: { schemas: [PATCH], Operations } });
     const identity = {
-        provider: "oidc:" + issuer, externalId: "stable-oidc-subject",
+        provider: "oidc:" + issuer, externalId: "directory-1",
         username: "ada@example.test", firstName: "Stale", lastName: "Claim",
     };
 
@@ -103,8 +104,22 @@ test("SCIM Users and Groups lifecycle over the application routes", async t => {
         const cfg = await request("/ServiceProviderConfig");
         assert.equal(cfg.body.patch.supported, true);
         assert.equal(cfg.body.bulk.supported, false);
+        assert.equal(cfg.body.bulk.maxOperations, 100);
         assert.equal((await request("/ResourceTypes")).body.totalResults, 2);
-        assert.equal((await request("/Schemas")).body.totalResults, 3);
+        const schemas = (await request("/Schemas")).body;
+        assert.equal(schemas.totalResults, 3);
+        const userSchema = schemas.Resources.find(r => r.id === USER);
+        assert.equal(userSchema.attributes.find(a => a.name === "photos").subAttributes.find(a => a.name === "value").type, "reference");
+        assert.ok(!userSchema.attributes.some(a => ["password", "groups"].includes(a.name)));
+    });
+
+    await t.test("SCIM does not take over first-time setup", async () => {
+        const denied = await create("staff@example.test", "from-idp");
+        assert.equal(denied.status, 409);
+        assert.equal(await Account.count(), 0);
+        await Account.create({
+            username: "local-admin", firstName: "Local", lastName: "Admin", password: await hash(password, 4),
+        });
     });
 
     await t.test("existing local accounts stay local and remain usable", async () => {
@@ -118,6 +133,7 @@ test("SCIM Users and Groups lifecycle over the application routes", async t => {
 
     let ada;
     let group;
+    let scimSocket;
     let account;
     let session;
     let apiKey;
@@ -128,7 +144,8 @@ test("SCIM Users and Groups lifecycle over the application routes", async t => {
         assert.equal(created.headers.get("location"), `${baseUrl}/Users/${ada.id}`);
         assert.equal(ada.active, true);
         assert.ok(!("password" in ada));
-        assert.equal((await create("ADA@example.test", "directory-2")).body.scimType, "uniqueness");
+        assert.equal((await create("ADA@example.test", "directory-2")).body.scimType, "invalidValue");
+        assert.equal((await create("ADA@example.test", "directory-1")).body.scimType, "uniqueness");
         assert.equal((await create("other@example.test", "directory-1")).status, 409);
         assert.equal((await create("other@example.test", "directory-2")).status, 201);
         assert.equal((await request("/Users?count=0")).body.totalResults, 2);
@@ -141,10 +158,31 @@ test("SCIM Users and Groups lifecycle over the application routes", async t => {
         assert.equal(wrongType.status, 400);
     });
 
+    await t.test("SCIMMY parses compound filters and the database paginates once", async () => {
+        const f = q => request("/Users?filter=" + encodeURIComponent(q));
+        assert.equal((await f('(userName eq "ADA@EXAMPLE.TEST" or userName eq "other@example.test") and externalId eq "directory-1"')).body.Resources[0].id, ada.id);
+        assert.equal((await f('externalId eq "Directory-1" or externalId eq "DiReCtOrY-2"')).body.totalResults, 0);
+        assert.equal((await f(USER + ':userName EQ "ADA@EXAMPLE.TEST"')).body.totalResults, 1);
+        assert.equal((await f('externalId eq "directory-1" or userName eq s0')).body.scimType, "invalidFilter");
+        const extra = await create("pagination@example.test", "pagination-3");
+        assert.equal(extra.status, 201);
+        const all = (await request("/Users")).body.Resources;
+        const page = (await request("/Users?startIndex=2&count=2")).body;
+        assert.equal(page.startIndex, 2);
+        assert.deepEqual(page.Resources.map(row => row.id), all.slice(1).map(row => row.id));
+        const startAfter = (await request("/Users?startIndex=4&count=2")).body;
+        assert.equal(startAfter.startIndex, 4);
+        assert.equal(startAfter.totalResults, 3);
+        assert.deepEqual(startAfter.Resources, []);
+        assert.equal((await request("/Users/" + extra.body.id, { method: "DELETE" })).status, 204);
+    });
+
     await t.test("only the chosen OIDC issuer can link the managed account", async () => {
         assert.equal((await findExternalAccount({ ...identity, provider: "ldap" })).action, "conflict");
         assert.equal((await findExternalAccount({ ...identity, provider: "oidc:https://other.example.test/" })).action, "conflict");
-        const plan = await findExternalAccount(identity);
+        assert.equal((await findExternalAccount({ ...identity, externalId: "different-subject" })).action, "conflict");
+        assert.equal((await findExternalAccount({ ...identity, externalId: "not-provisioned", username: "new@example.test" })).action, "conflict");
+        const plan = await findExternalAccount({ ...identity, username: "not-the-directory-username@example.test" });
         assert.equal(plan.action, "link");
         account = await applyExternalAccount(plan, identity);
         assert.equal(account.firstName, "Ada");
@@ -153,6 +191,12 @@ test("SCIM Users and Groups lifecycle over the application routes", async t => {
         apiKey = await createApiKey(account.id, { name: "test" });
         assert.equal((await request("/accounts/me", { auth: session.token, api: true })).status, 200);
         assert.equal((await request("/accounts/me", { auth: apiKey.token, api: true })).status, 200);
+        const { EventEmitter } = require("node:events");
+        scimSocket = Object.assign(new EventEmitter(), {
+            readyState: 1, OPEN: 1,
+            close(code) { this.closeCode = code; this.readyState = 3; this.emit("close"); },
+        });
+        assert.ok(await require("../middlewares/wsAuth").authenticateToken(scimSocket, session.token));
     });
 
     await t.test("standard PATCH and Authentik-style PUT keep IDs stable and reject partial invalid writes", async () => {
@@ -172,13 +216,41 @@ test("SCIM Users and Groups lifecycle over the application routes", async t => {
         assert.equal((await update(path, { op: "replace", value: { displayName: "Ada L." } })).body.displayName, "Ada L.");
     });
 
+    await t.test("SCIMMY handles enterprise and filtered multivalue PATCH without relaxing account rules", async () => {
+        const path = "/Users/" + ada.id;
+        const patched = await update(path,
+            { op: "replace", path: ENTERPRISE + ":department", value: "Platform" },
+            { op: "add", path: "emails", value: { type: "work", value: "work@example.test" } },
+            { op: "replace", path: 'emails[type eq "work"].value', value: "platform@example.test" },
+            { op: "add", path: "roles", value: [{ value: "administrator" }] });
+        assert.equal(patched.status, 200);
+        assert.ok(patched.body.schemas.includes(ENTERPRISE));
+        assert.equal(patched.body[ENTERPRISE].department, "Platform");
+        assert.equal(patched.body.emails.find(e => e.type === "work").value, "platform@example.test");
+        assert.equal(patched.body.emails.find(e => !e.type).value, "ada-renamed@example.test");
+        assert.equal((await require("../permissions/engine").getSystemPermissions(account.id)).isAdmin, false);
+        assert.equal((await update(path, { op: "replace", path: "externalId", value: "new-id" })).body.scimType, "mutability");
+        assert.equal((await update(path, { op: "replace", path: "password", value: "forbidden" })).body.scimType, "invalidPath");
+        assert.equal((await update(path, { op: "remove", path: "active." })).body.scimType, "invalidPath");
+        assert.equal((await update(path, { op: "replace", path: "active", value: "false" })).body.scimType, "invalidValue");
+        const persisted = (await request(path)).body;
+        assert.equal(persisted.active, true);
+        assert.equal(persisted.externalId, "directory-1");
+    });
+
     await t.test("groups use SCIM IDs but do not grant Nexterm permissions", async () => {
         const created = await request("/Groups", { method: "POST", data: {
             schemas: [GROUP], displayName: "Nexterm admins", externalId: "group-1",
         } });
         assert.equal(created.status, 201);
         group = created.body;
+        assert.equal((await request("/Groups", { method: "POST", data: {
+            schemas: [GROUP], displayName: "Nexterm admins", externalId: "different-group",
+        } })).status, 400);
         const path = "/Groups/" + group.id;
+        const quotedName = 'Group "quoted"';
+        assert.equal((await update(path, { op: "replace", path: "displayName", value: quotedName })).status, 200);
+        assert.equal((await request("/Groups?filter=" + encodeURIComponent("displayName eq " + JSON.stringify(quotedName)))).body.Resources[0].id, group.id);
         const renamed = await update(path, {
             op: "replace", value: { schemas: [GROUP], displayName: "Provisioned group", externalId: "group-1" },
         });
@@ -189,12 +261,17 @@ test("SCIM Users and Groups lifecycle over the application routes", async t => {
         assert.equal((await require("../permissions/engine").getSystemPermissions(account.id)).isAdmin, false);
         assert.equal((await update(path, { op: "remove", path: `members[value eq "${ada.id}"]` })).body.members.length, 0);
         assert.equal((await update(path, { op: "add", path: "members", value: [member] })).status, 200);
+        const limit = (await request("/ServiceProviderConfig")).body.bulk.maxOperations;
+        const changes = Array.from({ length: limit }, () => ({ op: "add", path: "members", value: [member] }));
+        assert.equal((await update(path, ...changes)).status, 200);
+        assert.equal((await update(path, ...changes, changes[0])).body.scimType, "invalidSyntax");
     });
 
     await t.test("suspension and DELETE revoke access while preserving account data", async () => {
         const path = "/Users/" + ada.id;
         assert.equal((await update(path, { op: "replace", path: "active", value: false })).body.active, false);
         assert.equal(await Session.count({ where: { accountId: account.id } }), 0);
+        assert.equal(scimSocket.closeCode, 4010);
         assert.equal(await ApiKey.count({ where: { accountId: account.id } }), 0);
         assert.equal((await request("/accounts/me", { auth: session.token, api: true })).status, 401);
         assert.equal((await request("/accounts/me", { auth: apiKey.token, api: true })).status, 401);
@@ -204,11 +281,95 @@ test("SCIM Users and Groups lifecycle over the application routes", async t => {
         assert.equal((await request(path)).status, 404);
         assert.equal((await request("/Groups/" + group.id)).body.members.length, 0);
         assert.ok(await Account.findByPk(account.id));
-        assert.equal((await create("ada-renamed@example.test", "different-directory-id")).status, 409);
+        assert.equal((await create("ada-renamed@example.test", "different-directory-id")).status, 400);
+        // Old credentials surviving an in-flight write remain invalid after reactivation.
+        const tokenHash = raw => createHash("sha256").update(raw).digest("hex");
+        const oldSession = randomBytes(48).toString("hex");
+        const oldKey = "nxt_" + randomBytes(32).toString("hex");
+        await db.getQueryInterface().bulkInsert("sessions", [{
+            accountId: account.id, ip: "-", userAgent: "-", tokenHash: tokenHash(oldSession),
+            scimRevision: session.scimRevision, createdAt: new Date(), lastActivity: new Date(),
+        }]);
+        await db.getQueryInterface().bulkInsert("api_keys", [{
+            accountId: account.id, name: "unusable prior revision", prefix: "nxt_", tokenHash: tokenHash(oldKey),
+            scimRevision: account.scimRevision, createdAt: new Date(),
+        }]);
         const restored = await create("ada-renamed@example.test", "directory-1");
         assert.equal(restored.body.id, ada.id);
         assert.equal(Boolean((await Account.findByPk(account.id)).scimDisabled), false);
         assert.equal((await request("/accounts/me", { auth: apiKey.token, api: true })).status, 401);
+        assert.equal((await request("/accounts/me", { auth: oldSession, api: true })).status, 401);
+        assert.equal((await request("/accounts/me", { auth: oldKey, api: true })).status, 401);
+        const fresh = await Session.create({ accountId: account.id, ip: "-", userAgent: "-" });
+        assert.equal((await request("/accounts/me", { auth: fresh.token, api: true })).status, 200);
         assert.equal((await request("/Groups/" + group.id, { method: "DELETE" })).status, 204);
     });
+    await t.test("admin settings use the shared database, preserve existing setup, and rotate tokens live", async () => {
+        const path = "/auth/scim/settings";
+        const admin = await Account.create({
+            username: "settings-admin@example.test", password: await hash(password, 4), firstName: "Settings", lastName: "Admin",
+        });
+        const adminSession = await Session.create({ accountId: admin.id, ip: "-", userAgent: "-" });
+        const regularSession = await Session.create({ accountId: account.id, ip: "-", userAgent: "-" });
+        const api = (opts = {}) => request(path, { auth: adminSession.token, api: true, ...opts });
+        const save = data => api({ method: "PATCH", data });
+        await require("../models/AccountPermission").create({
+            accountId: admin.id, permission: require("../permissions/registry").Permission.SETTINGS_AUTH_PROVIDERS, value: "allow",
+        });
+        await require("../models/OIDCProvider").create({
+            name: "Test OIDC", issuer, clientId: "test", redirectUri: "https://nexterm.example.test/api/auth/oidc/callback",
+            enabled: true,
+        });
+
+        const fallback = await api();
+        assert.equal(fallback.headers.get("cache-control"), "no-store");
+        assert.deepEqual(fallback.body, { source: "environment", enabled: true, hasToken: true, baseUrl, issuer });
+        assert.equal((await api({ auth: regularSession.token })).status, 403);
+        assert.equal((await api({ auth: regularSession.token, method: "PATCH", data: { enabled: false } })).status, 403);
+        assert.equal((await api({ auth: token })).status, 401);
+        const key = await createApiKey(admin.id, { name: "settings check" });
+        assert.equal((await api({ auth: key.token, method: "PATCH", data: { enabled: false } })).status, 403);
+        assert.equal((await save({ token: "short" })).status, 400);
+        assert.equal((await save({ token: token + "\n" })).status, 400);
+        assert.equal((await save({ baseUrl: "https://nexterm.example.test/not-scim" })).status, 400);
+        assert.equal((await save({ issuer: issuer.slice(0, -1) })).status, 409);
+
+        const imported = await save({ enabled: true });
+        assert.deepEqual(imported.body, { ...fallback.body, source: "database" });
+        const row = await require("../models/ScimSettings").findByPk(1);
+        assert.equal(row.tokenHash, createHash("sha256").update(token).digest("hex"));
+        assert.equal((await request("/Users")).status, 200);
+
+        const nextToken = randomBytes(32).toString("hex");
+        const updatedUrl = "https://new.example.test/api/scim/v2";
+        assert.equal((await save({ token: nextToken, baseUrl: updatedUrl })).status, 200);
+        assert.equal((await request("/Users")).status, 401);
+        assert.equal((await request("/ServiceProviderConfig", { auth: nextToken })).body.meta.location,
+            updatedUrl + "/ServiceProviderConfig");
+        assert.equal((await request("/ResourceTypes/User", { auth: nextToken })).body.meta.location,
+            updatedUrl + "/ResourceTypes/User");
+        assert.deepEqual((await api()).body, { ...imported.body, baseUrl: updatedUrl });
+
+        assert.equal((await save({ enabled: false })).body.enabled, false);
+        assert.equal((await request("/Users", { auth: nextToken })).status, 404);
+        assert.equal((await findExternalAccount(identity)).account.id, account.id);
+        assert.equal((await save({ enabled: true })).body.enabled, true);
+        assert.equal((await request("/Users", { auth: nextToken })).status, 200);
+
+        const settingsModel = require("../models/ScimSettings");
+        await settingsModel.destroy({ where: { id: 1 } });
+        delete process.env.SCIM_TOKEN;
+        try {
+            assert.equal((await api()).body.source, "none");
+            assert.equal((await request("/Users")).status, 404);
+            assert.equal((await save({ baseUrl, issuer, token: nextToken, enabled: false })).status, 400);
+            assert.equal((await save({ baseUrl, issuer: issuer.slice(0, -1), token: nextToken, enabled: true })).status, 400);
+            const setup = await save({ baseUrl, issuer, token: nextToken, enabled: true });
+            assert.deepEqual(setup.body, { source: "database", hasToken: true, enabled: true, issuer, baseUrl });
+            assert.equal((await request("/Users", { auth: nextToken })).status, 200);
+        } finally {
+            process.env.SCIM_TOKEN = token;
+        }
+    });
+
 });
