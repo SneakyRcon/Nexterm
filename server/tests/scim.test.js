@@ -53,7 +53,7 @@ test("SCIM Users and Groups lifecycle over the application routes", async t => {
     const MigrationRunner = require("../utils/migrationRunner");
     const oldMigration = new MigrationRunner();
     const migrationFiles = await oldMigration.getMigrationFiles();
-    oldMigration.getMigrationFiles = async () => migrationFiles.filter(name => !/^005[678]-/.test(name));
+    oldMigration.getMigrationFiles = async () => migrationFiles.filter(name => !/^005[6789]-/.test(name));
     await oldMigration.runMigrations();
     const password = "local-test-password";
     await new MigrationRunner().runMigrations();
@@ -181,7 +181,7 @@ test("SCIM Users and Groups lifecycle over the application routes", async t => {
         assert.equal((await findExternalAccount({ ...identity, provider: "ldap" })).action, "conflict");
         assert.equal((await findExternalAccount({ ...identity, provider: "oidc:https://other.example.test/" })).action, "conflict");
         assert.equal((await findExternalAccount({ ...identity, externalId: "different-subject" })).action, "conflict");
-        assert.equal((await findExternalAccount({ ...identity, externalId: "not-provisioned", username: "new@example.test" })).action, "conflict");
+        assert.equal((await findExternalAccount({ ...identity, externalId: "not-provisioned", username: "new@example.test" })).action, "provisioning-required");
         const plan = await findExternalAccount({ ...identity, username: "not-the-directory-username@example.test" });
         assert.equal(plan.action, "link");
         account = await applyExternalAccount(plan, identity);
@@ -304,6 +304,69 @@ test("SCIM Users and Groups lifecycle over the application routes", async t => {
         assert.equal((await request("/accounts/me", { auth: fresh.token, api: true })).status, 200);
         assert.equal((await request("/Groups/" + group.id, { method: "DELETE" })).status, 204);
     });
+    await t.test("SCIM adopts only a unique exact OIDC link, keeps account data, and can disable it", async () => {
+        const linkedUser = async (username, subject, host = issuer) => Account.create({
+            username, firstName: "Existing", lastName: "User", password: await hash(password, 4),
+            externalProvider: "oidc:" + host, externalId: subject,
+        });
+        const existing = await linkedUser("old-name@example.test", "existing-subject");
+        const perm = require("../permissions/registry").Permission.USERS_VIEW;
+        const AccountPermission = require("../models/AccountPermission");
+        await AccountPermission.create({ accountId: existing.id, permission: perm, value: "allow" });
+        const oldSession = await Session.create({ accountId: existing.id, ip: "-", userAgent: "-" });
+        const oldKey = await createApiKey(existing.id, { name: "existing key" });
+        let closeCode;
+        const { EventEmitter } = require("node:events");
+        const beforeAdoption = Object.assign(new EventEmitter(), {
+            readyState: 1, OPEN: 1, close(code) { closeCode = code; this.readyState = 3; this.emit("close"); },
+        });
+        assert.ok(await require("../middlewares/wsAuth").authenticateToken(beforeAdoption, oldSession.token));
+
+        assert.equal((await create(existing.username, "Existing-Subject")).status, 409);
+        const otherIssuer = await linkedUser("other-issuer@example.test", "other-issuer-subject", issuer.slice(0, -1));
+        assert.equal((await create(otherIssuer.username, otherIssuer.externalId)).status, 409);
+        await linkedUser("duplicate-one@example.test", "duplicate-subject");
+        await linkedUser("duplicate-two@example.test", "duplicate-subject");
+        assert.equal((await create("duplicate-three@example.test", "duplicate-subject")).status, 409);
+        assert.equal((await create(otherIssuer.username, existing.externalId)).status, 409);
+        assert.equal(Boolean((await Account.findByPk(existing.id)).scimManaged), false);
+
+        const before = await Account.count();
+        const adopted = await create("new-name@example.test", existing.externalId);
+        assert.equal(adopted.status, 201);
+        assert.equal(await Account.count(), before);
+        const managed = await Account.findByPk(existing.id);
+        assert.equal(managed.username, "new-name@example.test");
+        assert.equal(Boolean(managed.scimManaged), true);
+        assert.equal(managed.externalId, "existing-subject");
+        assert.equal(managed.externalProvider, "oidc:" + issuer);
+        assert.ok(await AccountPermission.findOne({ where: { accountId: existing.id, permission: perm } }));
+        const viaOidc = await findExternalAccount({ provider: managed.externalProvider, externalId: managed.externalId, username: managed.username });
+        assert.equal(viaOidc.account.id, existing.id);
+        assert.equal(viaOidc.action, "login");
+        assert.equal((await require("../controllers/account").updateExternalLink(existing.id, { allow: false })).code, 403);
+        const users = await request("/users/list?search=new-name", { auth: oldSession.token, api: true });
+        assert.equal(users.status, 200);
+        assert.equal(users.body.users[0].scimManaged, true);
+        assert.equal(users.body.users[0].externalId, undefined);
+        assert.equal(users.body.users[0].password, undefined);
+        assert.equal((await create(managed.username, managed.externalId)).status, 409);
+        assert.equal((await update("/Users/" + adopted.body.id, { op: "replace", path: "active", value: false })).status, 200);
+        assert.equal(closeCode, 4010);
+        assert.equal((await request("/accounts/me", { auth: oldSession.token, api: true })).status, 401);
+        assert.equal((await request("/accounts/me", { auth: oldKey.token, api: true })).status, 401);
+
+        const inactive = await linkedUser("inactive-on-adoption@example.test", "inactive-subject");
+        const session = await Session.create({ accountId: inactive.id, ip: "-", userAgent: "-" });
+        const disabled = await request("/Users", { method: "POST", data: {
+            ...user(inactive.username, inactive.externalId), active: false,
+        } });
+        assert.equal(disabled.status, 201);
+        assert.equal(Boolean((await Account.findByPk(inactive.id)).scimDisabled), true);
+        assert.equal(await Session.count({ where: { accountId: inactive.id } }), 0);
+        assert.equal((await request("/accounts/me", { auth: session.token, api: true })).status, 401);
+    });
+
     await t.test("admin settings use the shared database, preserve existing setup, and rotate tokens live", async () => {
         const path = "/auth/scim/settings";
         const admin = await Account.create({
@@ -362,6 +425,30 @@ test("SCIM Users and Groups lifecycle over the application routes", async t => {
         try {
             assert.equal((await api()).body.source, "none");
             assert.equal((await request("/Users")).status, 404);
+            const oidcPath = "/auth/providers/admin/oidc";
+            const options = { auth: adminSession.token, api: true };
+            const providers = await request("/auth/providers/admin", options);
+            assert.equal(providers.body.scimProvisioningPolicySupported, true);
+            const oidcData = {
+                name: "Before provisioning", issuer: "https://before.example.test/", clientId: "before",
+                redirectUri: "https://nexterm.example.test/api/auth/oidc/callback", requireScimProvisioning: true,
+            };
+            const added = await request(oidcPath, { ...options, method: "PUT", data: oidcData });
+            assert.equal(added.status, 201);
+            const oidcId = oidcPath + "/" + added.body.id;
+            const saved = await request(oidcId, options);
+            assert.equal(saved.body.requireScimProvisioning, true);
+            const newcomer = { ...identity, provider: "oidc:" + oidcData.issuer, username: "new@example.test" };
+            assert.equal((await findExternalAccount(newcomer, saved.body)).action, "provisioning-required");
+            const linked = await Account.create({
+                ...newcomer, externalProvider: newcomer.provider, firstName: "Existing", lastName: "User",
+                password: await hash(password, 4),
+            });
+            assert.equal((await findExternalAccount(newcomer, saved.body)).account.id, linked.id);
+            assert.equal((await request(oidcId, { ...options, method: "PATCH", data: { requireScimProvisioning: false } })).status, 200);
+            const reopened = await request(oidcId, options);
+            assert.equal(reopened.body.requireScimProvisioning, false);
+            assert.equal((await findExternalAccount({ ...newcomer, username: "another-new@example.test", externalId: "different-subject" }, reopened.body)).action, "create");
             assert.equal((await save({ baseUrl, issuer, token: nextToken, enabled: false })).status, 400);
             assert.equal((await save({ baseUrl, issuer: issuer.slice(0, -1), token: nextToken, enabled: true })).status, 400);
             const setup = await save({ baseUrl, issuer, token: nextToken, enabled: true });

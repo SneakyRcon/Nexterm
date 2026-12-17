@@ -3,6 +3,7 @@ import "./styles.sass";
 import { useEffect, useRef, useState } from "react";
 import { useTranslation } from "react-i18next";
 import Input from "@/common/components/IconInput";
+import Checkbox from "@/common/components/Checkbox";
 import SelectBox from "@/common/components/SelectBox";
 import {
     mdiAccountGroup,
@@ -23,7 +24,7 @@ import { getRequest, patchRequest, putRequest } from "@/common/utils/RequestUtil
 import { useToast } from "@/common/contexts/ToastContext.jsx";
 import { getBaseUrl } from "@/common/utils/ConnectionUtil.js";
 
-export const ProviderDialog = ({ open, onClose, provider, onSave }) => {
+export const ProviderDialog = ({ open, onClose, provider, onSave, scimPolicySupported }) => {
     const { t } = useTranslation();
     const { sendToast } = useToast();
 
@@ -44,6 +45,7 @@ export const ProviderDialog = ({ open, onClose, provider, onSave }) => {
     const [firstNameAttr, setFirstNameAttr] = useState("given_name");
     const [lastNameAttr, setLastNameAttr] = useState("family_name");
     const [showAdvanced, setShowAdvanced] = useState(false);
+    const [requireScimProvisioning, setRequireScimProvisioning] = useState(false);
 
     const [groupsAttribute, setGroupsAttribute] = useState("");
     const [requiredGroup, setRequiredGroup] = useState("");
@@ -71,6 +73,7 @@ export const ProviderDialog = ({ open, onClose, provider, onSave }) => {
             setUsernameAttr(provider.usernameAttribute);
             setFirstNameAttr(provider.firstNameAttribute);
             setLastNameAttr(provider.lastNameAttribute);
+            setRequireScimProvisioning(Boolean(provider.requireScimProvisioning));
             setGroupsAttribute(provider.groupsAttribute || "");
             setRequiredGroup(provider.requiredGroup || "");
             setGroupMappings(Array.isArray(provider.groupMappings)
@@ -88,6 +91,7 @@ export const ProviderDialog = ({ open, onClose, provider, onSave }) => {
             setUsernameAttr("preferred_username");
             setFirstNameAttr("given_name");
             setLastNameAttr("family_name");
+            setRequireScimProvisioning(false);
             setGroupsAttribute("");
             setRequiredGroup("");
             setGroupMappings([]);
@@ -130,6 +134,8 @@ export const ProviderDialog = ({ open, onClose, provider, onSave }) => {
                         role: mapping.role,
                     })),
             };
+
+            if (scimPolicySupported) data.requireScimProvisioning = requireScimProvisioning;
 
             if (clientSecret && clientSecret !== "********") {
                 data.clientSecret = clientSecret;
@@ -223,6 +229,19 @@ export const ProviderDialog = ({ open, onClose, provider, onSave }) => {
                                 <Input type="text" id="lastNameAttr" icon={mdiFormTextbox}
                                        placeholder={t('settings.authentication.providerDialog.fields.lastNameAttributePlaceholder')} value={lastNameAttr} setValue={setLastNameAttr} />
                             </div>
+
+                            {scimPolicySupported && (
+                                <div className="form-group">
+                                    <div className="scim-requirement">
+                                        <Checkbox id="requireScimProvisioning" size="small" checked={requireScimProvisioning}
+                                                  onChange={setRequireScimProvisioning} aria-describedby="requireScimProvisioningHint" />
+                                        <label htmlFor="requireScimProvisioning">{t('settings.authentication.providerDialog.fields.requireScimProvisioning')}</label>
+                                    </div>
+                                    <span id="requireScimProvisioningHint" className="field-hint">
+                                        {t('settings.authentication.providerDialog.fields.requireScimProvisioningHint')}
+                                    </span>
+                                </div>
+                            )}
 
                             <div className="group-sync">
                                 <h3>{t('settings.authentication.providerDialog.groupSync.title')}</h3>

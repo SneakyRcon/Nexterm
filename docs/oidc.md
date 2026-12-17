@@ -17,6 +17,7 @@ Go to **Settings** → **Authentication** → **Add Provider**.
 | Redirect URI  | Copy this to your IdP    |
 | Scope         | Usually `openid profile` |
 | End Session Endpoint | Optional logout URL override when discovery does not advertise one |
+| Require SCIM provisioning | Blocks creating new accounts at sign-in; existing links still work |
 
 ## Provider Setup
 

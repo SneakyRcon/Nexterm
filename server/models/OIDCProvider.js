@@ -90,6 +90,11 @@ module.exports = db.define("oidc_providers", {
             allowNull: false,
             defaultValue: false,
         },
+        requireScimProvisioning: {
+            type: Sequelize.BOOLEAN,
+            allowNull: false,
+            defaultValue: false,
+        },
         groupsAttribute: {
             type: Sequelize.STRING,
             allowNull: true,

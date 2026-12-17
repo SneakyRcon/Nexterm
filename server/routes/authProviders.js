@@ -99,7 +99,8 @@ app.get("/providers/admin", authenticate, requirePermission(Permission.SETTINGS_
             oidc.listProviders(false),
             ldap.listProviders(false),
         ]);
-        res.json({ oidc: oidcProviders, ldap: ldapProviders, scimSupported: !isDemoMode() });
+        const scimSupported = !isDemoMode();
+        res.json({ oidc: oidcProviders, ldap: ldapProviders, scimSupported, scimProvisioningPolicySupported: scimSupported });
     } catch (error) {
         res.status(500).json({ message: "Internal server error" });
     }
@@ -127,7 +128,7 @@ app.get("/providers/admin/oidc/:id", authenticate, requirePermission(Permission.
         const provider = await oidc.getProvider(req.params.id);
         if (!provider) return res.status(404).json({ message: "Provider not found" });
         provider.clientSecret = provider.clientSecret ? "********" : null;
-        res.json(provider);
+        res.json({ ...provider, requireScimProvisioning: Boolean(provider.requireScimProvisioning) });
     } catch (error) {
         res.status(500).json({ message: "Internal server error" });
     }

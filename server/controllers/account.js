@@ -155,15 +155,14 @@ module.exports.changeOwnPassword = async (account, currentSessionId, currentPass
 };
 
 module.exports.updateExternalLink = async (id, { allow }) => {
-    const account = await Account.findByPk(id);
-    if (account === null) return { code: 102, message: "The provided account does not exist" };
-
-    if (allow) {
-        await Account.update({ allowExternalLink: true }, { where: { id } });
-    } else {
-        await Account.update({ externalProvider: null, externalId: null, allowExternalLink: false }, { where: { id } });
-    }
-    return { account };
+    const values = allow ? { allowExternalLink: true } :
+        { externalProvider: null, externalId: null, allowExternalLink: false };
+    const [updated] = await Account.update(values, { where: { id, scimManaged: false } });
+    if (updated) return {};
+    const account = await Account.findByPk(id, { attributes: ["id", "scimManaged"] });
+    if (!account) return { code: 102, message: "The provided account does not exist" };
+    if (account.scimManaged) return { code: 403, message: "This account's sign-in link is managed by SCIM" };
+    return {};
 };
 
 module.exports.updateTOTP = async (id, status) => {
@@ -263,7 +262,7 @@ const attachGroups = async (users) => {
         for (const dg of defaultGroups) if (!all.some((g) => g.id === dg.id)) all.push(dg);
         all.sort((a, b) => a.sortOrder - b.sortOrder || a.id - b.id);
 
-        return { ...user, groups: all.map(toView) };
+        return { ...user, scimManaged: Boolean(user.scimManaged), groups: all.map(toView) };
     });
 };
 module.exports.attachGroups = attachGroups;

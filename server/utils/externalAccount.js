@@ -10,10 +10,12 @@ const LINK_CONFLICT = {
     message: "An account with this username already exists. Ask an administrator to allow linking it to your sign-in provider.",
 };
 
-const findExternalAccount = async ({ provider, externalId, username }) => {
+const findExternalAccount = async ({ provider, externalId, username }, { requireScimProvisioning = false } = {}) => {
     const denied = { account: null, action: "conflict" };
     const fromScimIssuer = provider.startsWith("oidc:") && (await resolveSettings())?.accountProvider === provider;
     const linked = await Account.findOne({ where: { externalProvider: provider, externalId } });
+    if (linked && provider.startsWith("oidc:") &&
+        (linked.externalProvider !== provider || linked.externalId !== externalId)) return denied;
     if (linked && !linked.scimManaged) return { account: linked, action: "login" };
 
     if (fromScimIssuer && externalId) {
@@ -32,7 +34,10 @@ const findExternalAccount = async ({ provider, externalId, username }) => {
     if (linked) return denied;
 
     const existing = await Account.findOne({ where: { username } });
-    if (!existing) return fromScimIssuer ? denied : { account: null, action: "create" };
+    if (!existing) {
+        const action = fromScimIssuer || requireScimProvisioning ? "provisioning-required" : "create";
+        return { account: null, action };
+    }
     if (!existing.scimManaged && !existing.externalProvider && existing.allowExternalLink)
         return { account: existing, action: "link" };
     return denied;

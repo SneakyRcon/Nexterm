@@ -65,7 +65,7 @@ for (const [type, { path }] of Object.entries(definitions)) {
     router.get(`/${path}/:id`, async (req, res) => response(res, 200,
         resource(await controller.get(type, req.params.id), res.locals.scim.baseUrl)));
     router.post(`/${path}`, async (req, res) => {
-        const row = await controller.create(type, req.body);
+        const row = await controller.create(type, req.body, res.locals.scim.accountProvider);
         const { baseUrl } = res.locals.scim;
         res.location(location(row, baseUrl));
         return response(res, 201, resource(row, baseUrl));

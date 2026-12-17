@@ -122,12 +122,31 @@ const disconnect = async (accountId, sessions) => {
     await sessionManager.removeAllByAccountId(accountId);
 };
 
-const create = async (type, body) => {
+const findAdoptableAccount = async (accountProvider, externalId, transaction) => {
+    if (!accountProvider || !externalId) return null;
+    const exact = (column, value) => sqlWhere(fn("HEX", col(column)), Buffer.from(value).toString("hex").toUpperCase());
+    const matches = await Account.findAll({
+        attributes: ["id", "externalProvider", "externalId", "scimManaged", "scimDisabled"],
+        where: {
+            externalProvider: accountProvider, externalId,
+            [Op.and]: [exact("externalProvider", accountProvider), exact("externalId", externalId)],
+        },
+        limit: 2, transaction, lock: transaction.LOCK.UPDATE,
+    });
+    if (matches.length > 1) throw conflict();
+    const [account] = matches;
+    if (!account) return null;
+    if (account.scimManaged || account.scimDisabled ||
+        account.externalProvider !== accountProvider || account.externalId !== externalId) throw conflict();
+    return account;
+};
+
+const create = async (type, body, accountProvider) => {
     const data = validate(type, body);
     // Generate an unusable password: provisioned users sign in through the configured OIDC issuer.
     const password = type === "User" ? await hash(randomBytes(32).toString("hex"), 10) : null;
     const candidate = resourceFields(type, data);
-    return write(async transaction => {
+    const result = await write(async transaction => {
         // Nexterm treats its first account as the setup admin. SCIM must never create that account.
         if (type === "User" && !await Account.count({ transaction }))
             throw new ScimError(409, "Complete Nexterm's initial administrator setup before provisioning users");
@@ -139,26 +158,38 @@ const create = async (type, body) => {
             throw invalid(`${definitions[type].name} belongs to a different directory identity`);
         if (type === "Group") {
             await ensureGroupMembers(data, transaction);
-            return ScimResource.create({ id: randomUUID(), type, ...candidate }, { transaction });
+            return { row: await ScimResource.create({ id: randomUUID(), type, ...candidate }, { transaction }) };
         }
         const previous = data.externalId && await ScimResource.findOne({
             where: { type, externalId: data.externalId, deleted: true },
             transaction, lock: transaction.LOCK.UPDATE,
         });
         if (previous && previous.externalId !== data.externalId) throw conflict();
-        const accountId = previous?.accountId ?? null;
+        const existing = previous ? null : await findAdoptableAccount(accountProvider, candidate.externalId, transaction);
+        const accountId = previous?.accountId ?? existing?.id ?? null;
         await ensureAccountNameAvailable(data.userName, accountId, transaction);
         if (previous) {
             await Account.update({ ...accountAttributes(data), scimRevision: db.literal("scimRevision + 1") },
                 { where: { id: accountId, scimManaged: true }, transaction });
             await ScimResource.update({ ...candidate, deleted: false }, { where: { id: previous.id }, transaction });
-            return find(type, previous.id, transaction);
+            return { row: await find(type, previous.id, transaction) };
+        }
+        if (existing) {
+            const values = { ...accountAttributes(data), scimManaged: true, allowExternalLink: false };
+            if (!data.active) values.scimRevision = db.literal("scimRevision + 1");
+            const [updated] = await Account.update(values, { where: { id: accountId, scimManaged: false }, transaction });
+            if (updated !== 1) throw conflict();
+            const row = await ScimResource.create({ id: randomUUID(), type, accountId, ...candidate }, { transaction });
+            const sessions = !data.active ? await endAccess(accountId, transaction) : null;
+            return { row, sessions };
         }
         const account = await Account.create({
             ...accountAttributes(data), scimManaged: true, password,
         }, { transaction });
-        return ScimResource.create({ id: randomUUID(), type, accountId: account.id, ...candidate }, { transaction });
+        return { row: await ScimResource.create({ id: randomUUID(), type, accountId: account.id, ...candidate }, { transaction }) };
     });
+    if (result.sessions) await disconnect(result.row.accountId, result.sessions);
+    return result.row;
 };
 
 const update = async (type, id, body, isPatch) => {

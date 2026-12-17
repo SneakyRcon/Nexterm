@@ -58,6 +58,7 @@ module.exports.listProviders = async (includeSecret = false, forPublic = false) 
                 groupsAttribute: provider.groupsAttribute,
                 requiredGroup: provider.requiredGroup,
                 groupMappings: provider.groupMappings,
+                requireScimProvisioning: !provider.isInternal && Boolean(provider.requireScimProvisioning),
             }),
             enabled: Boolean((forPublic && provider.isInternal) ? (provider.enabled || ldapEnabled) : provider.enabled),
             usernameAttribute: provider.usernameAttribute,
@@ -221,7 +222,14 @@ module.exports.handleOIDCCallback = async (query, userInfo) => {
             lastName: String(lastName),
         };
 
-        const plan = await findExternalAccount(identity);
+        const currentProvider = await OIDCProvider.findByPk(providerId, {
+            attributes: ["enabled", "issuer", "clientId", "requireScimProvisioning"],
+        });
+        if (!currentProvider?.enabled || currentProvider.issuer !== provider.issuer || currentProvider.clientId !== provider.clientId)
+            return { code: 403, message: "The sign-in provider changed. Please start again." };
+        const plan = await findExternalAccount(identity, { requireScimProvisioning: currentProvider.requireScimProvisioning });
+        if (plan.action === "provisioning-required")
+            return { code: 403, message: "Your account must be provisioned before you can sign in." };
         if (plan.action === "conflict") {
             logger.warn("OIDC login refused: username belongs to an unlinked account", { username: identity.username, provider: provider.id });
             return LINK_CONFLICT;

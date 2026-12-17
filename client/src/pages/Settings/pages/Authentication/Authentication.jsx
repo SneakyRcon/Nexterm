@@ -21,6 +21,7 @@ export const Authentication = () => {
     const [providers, setProviders] = useState([]);
     const [ldapProviders, setLdapProviders] = useState([]);
     const [scimSupported, setScimSupported] = useState(false);
+    const [scimPolicySupported, setScimPolicySupported] = useState(false);
     const [createDialogOpen, setCreateDialogOpen] = useState(false);
     const [ldapDialogOpen, setLdapDialogOpen] = useState(false);
     const [editProvider, setEditProvider] = useState(null);
@@ -35,6 +36,7 @@ export const Authentication = () => {
             setProviders(response.oidc || []);
             setLdapProviders(response.ldap || []);
             setScimSupported(response.scimSupported === true);
+            setScimPolicySupported(response.scimProvisioningPolicySupported === true);
         } catch (error) {
             console.error("Error loading providers:", error);
         }
@@ -206,7 +208,7 @@ export const Authentication = () => {
             {scimSupported && <ScimSettings providers={providers} />}
             <SessionLimits />
 
-            <ProviderDialog open={createDialogOpen} provider={editProvider}
+            <ProviderDialog open={createDialogOpen} provider={editProvider} scimPolicySupported={scimPolicySupported}
                 onClose={() => {
                     setCreateDialogOpen(false);
                     setEditProvider(null);

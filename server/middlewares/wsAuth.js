@@ -25,7 +25,8 @@ const authenticateToken = async (ws, sessionToken) => {
     if (!user || user.scimDisabled || user.scimRevision !== session.scimRevision)
         return ws.close(4004, "The token is not valid"), null;
     if (isGuestExpired(user)) return ws.close(4003, "Your demo session has expired"), null;
-    if (user.scimManaged) trackScimSocket(user.id, ws);
+    // An OIDC account may become SCIM-managed without reconnecting.
+    trackScimSocket(user.id, ws);
 
     return { session, user };
 };

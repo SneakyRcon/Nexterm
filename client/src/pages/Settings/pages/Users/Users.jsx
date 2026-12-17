@@ -143,7 +143,12 @@ export const Users = () => {
                     <LetterAvatar user={currentUser} size="md" showTooltip={false} />
                     <div className="user-info">
                         {getFullName(currentUser) && <span className="name">{getFullName(currentUser)}</span>}
-                        <span className="username">@{currentUser.username}</span>
+                        <div className="user-handle">
+                            <span className="username">@{currentUser.username}</span>
+                            {!!currentUser.scimManaged && (
+                                <span className="scim-managed-badge">{t("settings.users.scimManaged")}</span>
+                            )}
+                        </div>
                     </div>
                 </div>
             ),
@@ -247,7 +252,7 @@ export const Users = () => {
                     onClick={() => setPasswordChangeDialogOpen(true)}
                 />
 
-                {contextUser && (contextUser.externalProvider || contextUser.allowExternalLink ? (
+                {contextUser && !contextUser.scimManaged && (contextUser.externalProvider || contextUser.allowExternalLink ? (
                     <ContextMenuItem
                         icon={mdiLinkVariantOff}
                         label={t(contextUser.externalProvider ? "settings.users.contextMenu.unlinkExternal" : "settings.users.contextMenu.cancelExternalLink")}
