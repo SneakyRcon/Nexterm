@@ -471,6 +471,31 @@ test("SCIM Users and Groups lifecycle over the application routes", async t => {
         }
     });
 
+    await t.test("background profile refresh does not extend an idle session or API key activity", async () => {
+        const local = await Account.findOne({ where: { username: "local-admin" } });
+        const lastActivity = new Date(Date.now() - 60000);
+        const session = await Session.create({ accountId: local.id, ip: "original", userAgent: "-", lastActivity });
+        const profile = (suffix = "", auth = session.token) => request("/accounts/me" + suffix, { api: true, auth });
+        const background = await profile("?background=1");
+        assert.equal(background.status, 200);
+        assert.equal(background.body.permissionRefreshSupported, true);
+        assert.equal(background.headers.get("cache-control"), "no-store");
+        let row = await Session.findByPk(session.id);
+        assert.equal(new Date(row.lastActivity).getTime(), lastActivity.getTime());
+        assert.equal(row.ip, "original");
+
+        assert.equal((await profile()).status, 200);
+        row = await Session.findByPk(session.id);
+        assert.ok(new Date(row.lastActivity) > lastActivity);
+
+        const key = await createApiKey(local.id, { name: "profile activity check" });
+        assert.equal((await profile("?background=1", key.token)).status, 200);
+        assert.equal((await ApiKey.findOne({ where: { accountId: local.id, name: "profile activity check" } })).lastUsedAt, null);
+
+        await Session.update({ expiresAt: new Date(Date.now() - 1000) }, { where: { id: session.id } });
+        assert.equal((await profile("?background=1")).status, 401);
+    });
+
     await t.test("explicit SCIM mappings grant and revoke only directory-derived permission groups", async () => {
         const GroupMember = require("../models/GroupMember");
         const PermissionGroup = require("../models/PermissionGroup");
@@ -518,6 +543,7 @@ test("SCIM Users and Groups lifecycle over the application routes", async t => {
         const secondGrant = { ...firstGrant, scimGroupId: second.id };
         const originalAdminCount = await countAdmins();
         const canManage = () => request("/auth/providers/admin", { api: true, auth: personSession.token });
+        const profile = () => request("/accounts/me?background=1", { api: true, auth: personSession.token });
         const scimSettingsAccess = () => request("/auth/scim/settings", { api: true, auth: personSession.token });
         assert.equal((await update("/Users/" + person.id, { op: "add", path: "roles", value: [{ value: "Administrator" }] })).status, 200);
         assert.equal((await canManage()).status, 403);
@@ -525,7 +551,9 @@ test("SCIM Users and Groups lifecycle over the application routes", async t => {
         assert.equal((await save([{ ...firstGrant, permissionGroupId: defaultRole.id }])).status, 400);
         assert.equal((await save([firstGrant, firstGrant])).status, 400);
         const staleRevision = (await mappingRequest()).body.revision;
+        assert.equal((await profile()).body.isAdmin, false);
         assert.equal((await save([firstGrant, secondGrant])).status, 200);
+        assert.equal((await profile()).body.isAdmin, true);
         assert.equal((await save([], staleRevision)).status, 409);
         assert.equal((await canManage()).status, 200);
         assert.equal((await getSystemPermissions(String(personId))).isAdmin, true);
@@ -541,6 +569,7 @@ test("SCIM Users and Groups lifecycle over the application routes", async t => {
         assert.equal((await setMembership(source.id, [])).status, 200);
         assert.equal((await canManage()).status, 200);
         assert.equal((await setMembership(second.id, [])).status, 200);
+        assert.equal((await profile()).body.isAdmin, false);
         assert.equal((await canManage()).status, 403);
         assert.equal((await setMembership(source.id, [{ value: person.id }])).status, 200);
         assert.equal((await canManage()).status, 200);

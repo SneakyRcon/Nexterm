@@ -16,7 +16,7 @@ const rejectDemoGuest = (req, res, user) => {
     return false;
 };
 
-module.exports.authenticate = async (req, res, next) => {
+const authenticate = async (req, res, next, touchActivity = true) => {
     const authHeader = req.header("authorization");
     if (!authHeader)
         return res.status(400).json({ message: "You need to provide the 'authorization' header" });
@@ -28,7 +28,7 @@ module.exports.authenticate = async (req, res, next) => {
     const token = headerTrimmed[1];
 
     if (isApiKeyToken(token)) {
-        const result = await validateApiKey(token);
+        const result = await validateApiKey(token, { touchActivity });
         if (!result)
             return res.status(401).json({ message: "The provided API key is not valid" });
 
@@ -42,16 +42,21 @@ module.exports.authenticate = async (req, res, next) => {
     if (req.session === null)
         return res.status(401).json({ message: "The provided token is not valid" });
 
-    await Session.update({ lastActivity: new Date(), ip: req.ip }, { where: { id: req.session.id } });
+    if (touchActivity) await Session.update({ lastActivity: new Date(), ip: req.ip }, { where: { id: req.session.id } });
 
     req.user = await Account.findByPk(req.session.accountId);
     if (req.user === null)
         return res.status(401).json({ message: "The account associated to the token is not registered" });
 
+    if (req.user.scimDisabled || req.user.scimRevision !== req.session.scimRevision)
+        return res.status(401).json({ message: "The provided token is not valid" });
     if (rejectDemoGuest(req, res, req.user)) return;
 
     next();
 };
+
+module.exports.authenticate = (req, res, next) => authenticate(req, res, next);
+module.exports.authenticatePassive = (req, res, next) => authenticate(req, res, next, false);
 
 module.exports.authenticateQuery = async (req, res, next) => {
     const token = req.query.token;

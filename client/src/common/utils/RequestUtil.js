@@ -47,10 +47,9 @@ export const uploadFile = async (url, file, { onProgress, timeout = 300000, head
     return browserUpload({ url: fullUrl, file, headers, signal, timeout, onProgress: reportPercent });
 };
 
-export const request = async (url, method, body, headers) => {
+export const request = async (url, method, body, headers, baseUrl = getBaseUrl()) => {
     url = url.startsWith("/") ? url.substring(1) : url;
     
-    const baseUrl = getBaseUrl();
     const fullUrl = baseUrl ? `${baseUrl}/api/${url}` : `/api/${url}`;
 
     const response = await tauriFetch(fullUrl, {
@@ -93,8 +92,8 @@ export const getToken = () => {
     return localStorage.getItem("overrideToken") || localStorage.getItem("sessionToken");
 }
 
-export const sessionRequest = (url, method, token, body) => {
-    return request(url, method, body, {"Authorization": `Bearer ${token}`});
+export const sessionRequest = (url, method, token, body, baseUrl) => {
+    return request(url, method, body, {"Authorization": `Bearer ${token}`}, baseUrl);
 }
 
 export const getRequest = (url) => {

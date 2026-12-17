@@ -1,7 +1,7 @@
-import { createContext, useEffect, useState } from "react";
+import { createContext, useCallback, useEffect, useRef, useState } from "react";
 import { lazyDialog } from "@/common/utils/lazyDialog.jsx";
 import TranslationsReady from "@/common/components/TranslationsReady.jsx";
-import { getRequest, postRequest } from "@/common/utils/RequestUtil.js";
+import { getRequest, getToken, postRequest, sessionRequest } from "@/common/utils/RequestUtil.js";
 import { useLocation, useNavigate } from "react-router-dom";
 import { useToast } from "@/common/contexts/ToastContext.jsx";
 import { isTauri, getActiveServerUrl, setActiveServerUrl } from "@/common/utils/TauriUtil.js";
@@ -14,6 +14,9 @@ import {
 const LoginDialog = lazyDialog(() => import("@/common/components/LoginDialog"));
 const ConnectorSetup = lazyDialog(() => import("@/common/components/ConnectorSetup"));
 
+const PROFILE_REFRESH_MS = 60_000;
+const FOCUS_REFRESH_THROTTLE_MS = 1_000;
+
 export const UserContext = createContext({});
 
 export const UserProvider = ({ children }) => {
@@ -21,52 +24,76 @@ export const UserProvider = ({ children }) => {
     const navigate = useNavigate();
 
     const isConnectorMode = isTauri();
-    const hasActiveServer = !!getActiveServerUrl();
-
-    const [sessionToken, setSessionToken] = useState(localStorage.getItem("overrideToken")
-        || localStorage.getItem("sessionToken"));
+    const [session, setSession] = useState(() => ({
+        token: getToken(),
+        serverUrl: isConnectorMode ? getActiveServerUrl() : "",
+    }));
+    const { token: sessionToken, serverUrl } = session;
     const [firstTimeSetup, setFirstTimeSetup] = useState(false);
     const [user, setUser] = useState(null);
     const [addingServer, setAddingServer] = useState(false);
     const {sendToast} = useToast();
+    const profileRequest = useRef(null);
+    const loggingOut = useRef(false);
 
-    const updateSessionToken = (sessionToken) => {
-        setSessionToken(sessionToken);
-        localStorage.setItem("sessionToken", sessionToken);
+    const changeSession = token => {
+        profileRequest.current = null;
+        setUser(null);
+        setSession({ token, serverUrl: isConnectorMode ? getActiveServerUrl() : "" });
+    };
 
+    const updateSessionToken = token => {
+        localStorage.removeItem("overrideToken");
+        localStorage.setItem("sessionToken", token);
         const activeId = getActiveServerId();
-        if (activeId) updateServerToken(activeId, sessionToken);
-
-        login();
+        if (activeId) updateServerToken(activeId, token);
+        changeSession(token);
     };
 
-    const checkFirstTimeSetup = async () => {
-        if (isConnectorMode && !hasActiveServer) return;
+    const refreshProfile = useCallback(async (background = false) => {
+        const sessionMatches = () => !loggingOut.current && getToken() === sessionToken
+            && (!isConnectorMode || (!!serverUrl && getActiveServerUrl() === serverUrl));
+        if (!sessionToken || !sessionMatches()) return;
+        if (background && profileRequest.current) return;
+        const pending = {};
+        profileRequest.current = pending;
+        const isCurrent = () => profileRequest.current === pending && sessionMatches();
 
         try {
-            const response = await getRequest("service/is-fts");
-            setFirstTimeSetup(response);
-        } catch (error) {
-            console.error(error);
-        }
-    };
-
-    const login = async () => {
-        if (isConnectorMode && !hasActiveServer) return;
-        
-        try {
-            const userObj = await getRequest("accounts/me");
-            setUser(userObj);
-        } catch (error) {
-            if (error.message === "Unauthorized") {
-                setSessionToken(null);
-                localStorage.removeItem("sessionToken");
-                checkFirstTimeSetup();
+            // Pin the URL as well as the token: Connector Setup can temporarily target another server.
+            const path = background ? "accounts/me?background=1" : "accounts/me";
+            const profile = await sessionRequest(path, "GET", sessionToken, undefined, serverUrl);
+            if (!isCurrent()) return;
+            if (background) {
+                setUser(current => {
+                    if (!current || current.id !== profile.id) return current;
+                    const permissions = profile.permissions || [];
+                    const previous = current.permissions || [];
+                    if (current.isAdmin === profile.isAdmin && previous.length === permissions.length
+                        && previous.every((permission, index) => permission === permissions[index])) return current;
+                    return { ...current, isAdmin: profile.isAdmin, permissions };
+                });
+            } else {
+                setUser(profile);
             }
+        } catch (error) {
+            if (error.message !== "Unauthorized" || !isCurrent()) return;
+            if (localStorage.getItem("overrideToken") === sessionToken)
+                localStorage.removeItem("overrideToken");
+            else
+                localStorage.removeItem("sessionToken");
+            setUser(null);
+            setSession({ token: getToken(), serverUrl });
+        } finally {
+            if (profileRequest.current === pending) profileRequest.current = null;
         }
-    };
+    }, [sessionToken, serverUrl, isConnectorMode]);
+
+    const login = useCallback(() => refreshProfile(), [refreshProfile]);
 
     const logout = async () => {
+        loggingOut.current = true;
+        profileRequest.current = null;
         let result = null;
         if (!isConnectorMode) markExplicitLogout();
 
@@ -101,8 +128,7 @@ export const UserProvider = ({ children }) => {
 
     const overrideToken = (token) => {
         localStorage.setItem("overrideToken", token);
-        setSessionToken(token);
-        login();
+        changeSession(token);
     };
 
     const hasPermission = (permission) =>
@@ -127,11 +153,42 @@ export const UserProvider = ({ children }) => {
         return () => clearTimeout(timer);
     }, [user?.demoExpiresAt]);
 
-    useEffect(() => {
-        if (isConnectorMode && !hasActiveServer) return;
+    useEffect(() => () => { profileRequest.current = null; }, []);
 
-        sessionToken ? login() : checkFirstTimeSetup();
-    }, [sessionToken]);
+    useEffect(() => {
+        if (sessionToken) {
+            login();
+            return;
+        }
+        if (isConnectorMode && !getActiveServerUrl()) return;
+
+        let active = true;
+        getRequest("service/is-fts").then(result => {
+            if (active && !getToken()) setFirstTimeSetup(result);
+        }).catch(console.error);
+        return () => { active = false; };
+    }, [session, login, isConnectorMode]);
+
+    const permissionRefreshSupported = user?.permissionRefreshSupported === true;
+    useEffect(() => {
+        if (!sessionToken || !permissionRefreshSupported || addingServer) return;
+
+        let lastAttempt = 0;
+        const refresh = () => {
+            const now = Date.now();
+            if (document.visibilityState !== "visible" || now - lastAttempt < FOCUS_REFRESH_THROTTLE_MS) return;
+            lastAttempt = now;
+            refreshProfile(true);
+        };
+        document.addEventListener("visibilitychange", refresh);
+        window.addEventListener("focus", refresh);
+        const timer = setInterval(refresh, PROFILE_REFRESH_MS);
+        return () => {
+            clearInterval(timer);
+            document.removeEventListener("visibilitychange", refresh);
+            window.removeEventListener("focus", refresh);
+        };
+    }, [sessionToken, permissionRefreshSupported, addingServer, refreshProfile]);
 
     return (
         <UserContext.Provider value={{ updateSessionToken, user, sessionToken, firstTimeSetup, login, logout, overrideToken, hasPermission, isConnectorMode, addingServer, setAddingServer }}>

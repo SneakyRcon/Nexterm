@@ -74,7 +74,7 @@ const deleteApiKey = async (accountId, id) => {
     return { success: true };
 };
 
-const validateApiKey = async (token) => {
+const validateApiKey = async (token, { touchActivity = true } = {}) => {
     if (!isApiKeyToken(token)) return null;
 
     const key = await ApiKey.findOne({ where: { tokenHash: hashToken(token) } });
@@ -88,7 +88,7 @@ const validateApiKey = async (token) => {
     const account = await Account.findByPk(key.accountId);
     if (!account || account.scimDisabled || account.scimRevision !== key.scimRevision) return null;
 
-    await ApiKey.update({ lastUsedAt: new Date() }, { where: { id: key.id } });
+    if (touchActivity) await ApiKey.update({ lastUsedAt: new Date() }, { where: { id: key.id } });
 
     return { account, apiKey: key };
 };

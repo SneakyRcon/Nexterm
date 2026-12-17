@@ -7,7 +7,7 @@ const { createAccount, selfRegister, getFTSStatus, updateTOTP, changeOwnPassword
 const { startTotpSetup, verifyTotpCode } = require("../utils/totp");
 const express = require("express");
 const stateBroadcaster = require("../lib/StateBroadcaster");
-const { authenticate, authenticateQuery } = require("../middlewares/auth");
+const { authenticate, authenticatePassive, authenticateQuery } = require("../middlewares/auth");
 const { getAvatarPath, avatarExists, MAX_AVATAR_UPLOAD_SIZE, AVATAR_CONTENT_TYPE } = require("../utils/avatarService");
 const { sendError } = require("../utils/error");
 const { getSystemPermissions } = require("../permissions/engine");
@@ -27,9 +27,15 @@ app.get("/search", authenticate, route({
     res.json(await searchUsers(search));
 });
 
-app.get("/me", authenticate, route({
+// Background profile refresh must not keep an idle login session alive.
+const authenticateProfile = (req, res, next) => {
+    res.set("Cache-Control", "no-store");
+    return (req.query.background === "1" ? authenticatePassive : authenticate)(req, res, next);
+};
+app.get("/me", authenticateProfile, route({
     summary: "Get current user information",
     description: "Retrieves the authenticated user's profile information including username, TOTP status, name, and role.",
+    query: Joi.object({ background: Joi.string().valid("1").description("Refresh without extending session activity") }),
 }), async (req, res) => {
     if (!req.user) return sendError(res, 401, 205, "You are not authenticated.");
 
@@ -38,7 +44,7 @@ app.get("/me", authenticate, route({
     res.json({
         id: req.user.id, username: req.user.username, totpEnabled: req.user.totpEnabled,
         firstName: req.user.firstName, lastName: req.user.lastName,
-        isAdmin, permissions,
+        isAdmin, permissions, permissionRefreshSupported: true,
         sessionSync: req.user.sessionSync, preferences: req.user.preferences || {},
         activeThemeId: req.user.activeThemeId || null,
         avatarHash: req.user.avatarHash || null,
