@@ -37,6 +37,8 @@ app.patch("/sessions/settings", authenticate, requirePermission(Permission.SETTI
 });
 
 const scimSettings = require("../controllers/scimSettings");
+const scimGroupMappings = require("../controllers/scimGroupMappings");
+const { isAccountAdmin } = require("../utils/permission");
 const { tokenPattern } = require("../utils/scimConfig");
 const { isDemoMode } = require("../utils/demoMode");
 
@@ -55,6 +57,36 @@ app.get("/scim/settings", ...scimAdmin, route({
     description: "Returns the provisioning configuration without the bearer token.",
     tag: "Auth providers",
 }), async (_req, res) => res.json(scimSettings.summarize(await scimSettings.resolveSettings())));
+
+// Only impersonation sessions have an explicit expiresAt; normal sessions use the shared limits.
+const canManageScimGroupMappings = req => !req.apiKey && !!req.session &&
+    req.session.expiresAt == null && isAccountAdmin(req.user.id);
+const requireScimGroupMappingsAdmin = async (req, res, next) => {
+    if (!await canManageScimGroupMappings(req))
+        return res.status(403).json({ code: 403, message: "A locally assigned administrator must sign in to manage SCIM group mappings." });
+    next();
+};
+
+app.get("/scim/group-mappings", ...scimAdmin, requireScimGroupMappingsAdmin, route({
+    summary: "Get inbound SCIM group mappings",
+    tag: "Auth providers",
+}), async (_req, res) => res.json(await scimGroupMappings.list()));
+
+app.put("/scim/group-mappings", ...scimAdmin, requireScimGroupMappingsAdmin, route({
+    summary: "Replace inbound SCIM group mappings",
+    tag: "Auth providers",
+    body: Joi.object({
+        revision: Joi.string().pattern(/^[a-f0-9]{64}$/).required(),
+        mappings: Joi.array().items(Joi.object({
+            scimGroupId: Joi.string().guid({ version: "uuidv4", separator: "-" }).lowercase().required(),
+            permissionGroupId: Joi.number().integer().positive().max(2147483647).required(),
+        })).unique().max(100).required(),
+    }),
+}), async (req, res) => {
+    const result = await scimGroupMappings.replace(req.body.mappings, req.body.revision, req.user.id);
+    if (result.code) return res.status(result.code).json(result);
+    res.json(result);
+});
 
 app.patch("/scim/settings", ...scimAdmin, route({
     summary: "Update inbound SCIM settings",
@@ -100,7 +132,8 @@ app.get("/providers/admin", authenticate, requirePermission(Permission.SETTINGS_
             ldap.listProviders(false),
         ]);
         const scimSupported = !isDemoMode();
-        res.json({ oidc: oidcProviders, ldap: ldapProviders, scimSupported, scimProvisioningPolicySupported: scimSupported });
+        const scimGroupMappingsSupported = scimSupported && await canManageScimGroupMappings(req);
+        res.json({ oidc: oidcProviders, ldap: ldapProviders, scimSupported, scimProvisioningPolicySupported: scimSupported, scimGroupMappingsSupported });
     } catch (error) {
         res.status(500).json({ message: "Internal server error" });
     }

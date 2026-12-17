@@ -9,12 +9,13 @@ import { SettingsHeading } from "@/common/components/SettingsDialog/SettingsHead
 import { useToast } from "@/common/contexts/ToastContext.jsx";
 import { getRequest, patchRequest } from "@/common/utils/RequestUtil.js";
 import { getBaseUrl } from "@/common/utils/ConnectionUtil.js";
+import { ScimGroupMappings } from "./ScimGroupMappings.jsx";
 import "./styles.sass";
 
 const endpoint = "auth/scim/settings";
 const key = "settings.authentication.scim.";
 
-export const ScimSettings = ({ providers }) => {
+export const ScimSettings = ({ providers, groupMappingsSupported }) => {
     const { t } = useTranslation();
     const { sendToast } = useToast();
     const [saved, setSaved] = useState(null);
@@ -129,6 +130,7 @@ export const ScimSettings = ({ providers }) => {
                 <Button buttonType="submit" icon={mdiContentSaveOutline} text={t("common.save")}
                         disabled={busy || !dirty || (!saved.issuer && !form.enabled) || !form.issuer || !form.baseUrl || (!saved.hasToken && !token)} />
             </form>
+            {groupMappingsSupported && <ScimGroupMappings />}
         </section>
     );
 };

@@ -53,7 +53,7 @@ test("SCIM Users and Groups lifecycle over the application routes", async t => {
     const MigrationRunner = require("../utils/migrationRunner");
     const oldMigration = new MigrationRunner();
     const migrationFiles = await oldMigration.getMigrationFiles();
-    oldMigration.getMigrationFiles = async () => migrationFiles.filter(name => !/^005[6789]-/.test(name));
+    oldMigration.getMigrationFiles = async () => migrationFiles.filter(name => !/^(005[6789]|0060)-/.test(name));
     await oldMigration.runMigrations();
     const password = "local-test-password";
     await new MigrationRunner().runMigrations();
@@ -457,6 +457,94 @@ test("SCIM Users and Groups lifecycle over the application routes", async t => {
         } finally {
             process.env.SCIM_TOKEN = token;
         }
+    });
+
+    await t.test("explicit SCIM mappings grant and revoke only directory-derived permission groups", async () => {
+        const GroupMember = require("../models/GroupMember");
+        const PermissionGroup = require("../models/PermissionGroup");
+        const ScimResource = require("../models/ScimResource");
+        const { getSystemPermissions } = require("../permissions/engine");
+        const { Permission } = require("../permissions/registry");
+        const { countAdmins } = require("../utils/permission");
+        const mappingPath = "/auth/scim/group-mappings";
+        const local = await Account.findOne({ where: { username: "local-admin" } });
+        const adminRole = await PermissionGroup.findOne({ where: { isAdmin: true } });
+        const defaultRole = await PermissionGroup.findOne({ where: { isDefault: true } });
+        await GroupMember.create({ accountId: local.id, groupId: adminRole.id });
+        const localSession = await Session.create({ accountId: local.id, ip: "-", userAgent: "-" });
+        const localAuth = { api: true, auth: localSession.token };
+        const mappingRequest = (opts = {}) => request(mappingPath, { ...localAuth, ...opts });
+        const save = async (mappings, revision) => mappingRequest({
+            method: "PUT", data: { mappings, revision: revision ?? (await mappingRequest()).body.revision },
+        });
+        assert.equal((await request("/auth/scim/settings", { ...localAuth, method: "PATCH", data: { token } })).status, 200);
+
+        const delegate = await Account.findOne({ where: { username: "settings-admin@example.test" } });
+        const delegateSession = await Session.create({ accountId: delegate.id, ip: "-", userAgent: "-" });
+        const delegated = { api: true, auth: delegateSession.token };
+        assert.equal((await request("/auth/providers/admin", delegated)).body.scimGroupMappingsSupported, false);
+        assert.equal((await mappingRequest({ ...delegated, method: "PUT", data: { mappings: [] } })).status, 403);
+        const adminKey = await createApiKey(local.id, { name: "no mapping API key" });
+        assert.equal((await mappingRequest({ auth: adminKey.token })).status, 403);
+        const impersonated = await Session.create({
+            accountId: local.id, ip: "Admin", userAgent: "-", expiresAt: new Date(Date.now() + 3600000),
+        });
+        assert.equal((await mappingRequest({ auth: impersonated.token })).status, 403);
+        assert.equal((await request("/auth/providers/admin", localAuth)).body.scimGroupMappingsSupported, true);
+
+        const person = (await create("scim-role-user@example.test", "scim-role-user")).body;
+        const personId = (await ScimResource.findByPk(person.id)).accountId;
+        const personSession = await Session.create({ accountId: personId, ip: "-", userAgent: "-" });
+        const createGroup = (displayName, externalId) => request("/Groups", { method: "POST",
+            data: { schemas: [GROUP], displayName, externalId, members: [{ value: person.id }] },
+        });
+        const setMembership = (id, members) =>
+            update("/Groups/" + id, { op: "replace", path: "members", value: members });
+        const source = (await createGroup("nexterm-admins", "scim-role-team")).body;
+        const second = (await createGroup("second-admins", "scim-second-team")).body;
+        const firstGrant = { scimGroupId: source.id, permissionGroupId: adminRole.id };
+        const secondGrant = { ...firstGrant, scimGroupId: second.id };
+        const originalAdminCount = await countAdmins();
+        const canManage = () => request("/auth/providers/admin", { api: true, auth: personSession.token });
+        assert.equal((await update("/Users/" + person.id, { op: "add", path: "roles", value: [{ value: "Administrator" }] })).status, 200);
+        assert.equal((await canManage()).status, 403);
+        assert.equal((await save([{ ...firstGrant, scimGroupId: person.id }])).status, 400);
+        assert.equal((await save([{ ...firstGrant, permissionGroupId: defaultRole.id }])).status, 400);
+        assert.equal((await save([firstGrant, firstGrant])).status, 400);
+        const staleRevision = (await mappingRequest()).body.revision;
+        assert.equal((await save([firstGrant, secondGrant])).status, 200);
+        assert.equal((await save([], staleRevision)).status, 409);
+        assert.equal((await canManage()).status, 200);
+        assert.equal((await getSystemPermissions(String(personId))).isAdmin, true);
+        assert.equal((await canManage()).body.scimGroupMappingsSupported, false);
+        assert.equal((await mappingRequest({ auth: personSession.token })).status, 403);
+        assert.equal((await countAdmins()), originalAdminCount);
+        assert.equal(await GroupMember.count({ where: { accountId: personId } }), 0);
+        assert.equal((await request("/users/list?search=scim-role-user", localAuth)).body.users[0].groups.some(g => g.id === adminRole.id), true);
+
+        assert.equal((await update("/Groups/" + source.id, { op: "replace", path: "displayName", value: "renamed-admins" })).status, 200);
+        assert.equal((await mappingRequest()).body.groups.find(g => g.id === source.id).displayName, "renamed-admins");
+        assert.equal((await setMembership(source.id, [])).status, 200);
+        assert.equal((await canManage()).status, 200);
+        assert.equal((await setMembership(second.id, [])).status, 200);
+        assert.equal((await canManage()).status, 403);
+        assert.equal((await setMembership(source.id, [{ value: person.id }])).status, 200);
+        assert.equal((await canManage()).status, 200);
+        assert.equal((await update("/Users/" + person.id, { op: "replace", path: "active", value: false })).status, 200);
+        assert.equal((await getSystemPermissions(personId)).isAdmin, false);
+        assert.equal((await update("/Users/" + person.id, { op: "replace", path: "active", value: true })).status, 200);
+        assert.equal((await getSystemPermissions(personId)).isAdmin, true);
+        assert.equal((await request("/Groups/" + source.id, { method: "DELETE" })).status, 204);
+        const replacement = await createGroup("renamed-admins", "scim-role-team");
+        assert.equal(replacement.status, 201);
+        assert.notEqual(replacement.body.id, source.id);
+        assert.deepEqual((await mappingRequest()).body.mappings, [secondGrant]);
+        assert.equal((await getSystemPermissions(personId)).isAdmin, false);
+        await GroupMember.create({ accountId: personId, groupId: adminRole.id });
+        assert.equal((await save([])).status, 200);
+        assert.equal((await getSystemPermissions(personId)).isAdmin, true);
+        assert.equal(await GroupMember.count({ where: { accountId: personId, groupId: adminRole.id } }), 1);
+        assert.ok((await getSystemPermissions(local.id)).permissions.includes(Permission.SETTINGS_AUTH_PROVIDERS));
     });
 
 });

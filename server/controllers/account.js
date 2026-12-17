@@ -11,6 +11,7 @@ const PermissionGroup = require("../models/PermissionGroup");
 const GroupMember = require("../models/GroupMember");
 const AccountPermission = require("../models/AccountPermission");
 const { isAccountAdmin, countAdmins } = require("../utils/permission");
+const { getScimGroupsByAccount } = require("../permissions/scimGroups");
 const { saveAvatar, deleteAvatar, isWebP } = require("../utils/avatarService");
 const { ACCOUNT_VIEW_ATTRIBUTES } = require("../utils/accountView");
 const logger = require("../utils/logger");
@@ -243,9 +244,10 @@ const attachGroups = async (users) => {
     if (!users.length) return users;
 
     const userIds = users.map((u) => u.id);
-    const [memberships, groups] = await Promise.all([
+    const [memberships, groups, scimGroups] = await Promise.all([
         GroupMember.findAll({ where: { accountId: { [Op.in]: userIds } } }),
         PermissionGroup.findAll({ order: [["sortOrder", "ASC"], ["id", "ASC"]] }),
+        getScimGroupsByAccount(userIds),
     ]);
 
     const groupById = new Map(groups.map((g) => [g.id, g]));
@@ -259,6 +261,10 @@ const attachGroups = async (users) => {
             .filter(Boolean);
 
         const all = [...assigned];
+        for (const id of scimGroups.get(user.id) || []) {
+            const group = groupById.get(id);
+            if (group && !all.some(existing => existing.id === id)) all.push(group);
+        }
         for (const dg of defaultGroups) if (!all.some((g) => g.id === dg.id)) all.push(dg);
         all.sort((a, b) => a.sortOrder - b.sortOrder || a.id - b.id);
 

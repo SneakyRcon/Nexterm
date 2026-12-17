@@ -45,3 +45,45 @@
       border-color: colors.$primary
       outline: none
       box-shadow: colors.$focus-ring
+
+  &__group-mappings
+    margin-top: 1.5rem
+    padding-top: 1.25rem
+    border-top: 1px solid colors.$border
+
+  &__mapping-list
+    display: flex
+    flex-direction: column
+    gap: 0.5rem
+    list-style: none
+    padding: 0
+    margin: 0
+
+    li
+      display: flex
+      align-items: center
+      justify-content: space-between
+      gap: 0.75rem
+      padding: 0.5rem 0.75rem
+      background: colors.$dark-gray
+      border: 1px solid colors.$gray
+      border-radius: 0.625rem
+
+      span
+        overflow-wrap: anywhere
+
+  &__add-mapping
+    display: flex
+    flex-wrap: wrap
+    align-items: flex-end
+    gap: 0.75rem
+
+    .scim-settings__field
+      flex: 1 1 12rem
+      min-width: 0
+
+    select
+      width: 100%
+
+  &__group-mappings &__admin-warning
+    color: colors.$warning

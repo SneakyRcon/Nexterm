@@ -6,16 +6,18 @@ const AccountPermission = require("../models/AccountPermission");
 const OrganizationMember = require("../models/OrganizationMember");
 const OrganizationMemberPermission = require("../models/OrganizationMemberPermission");
 const registry = require("./registry");
+const { getScimGroupsByAccount } = require("./scimGroups");
 
 const { ADMIN_WILDCARD, Permission } = registry;
 
 const getGroupsForAccount = async (accountId) => {
-    const [memberships, groups] = await Promise.all([
+    const [memberships, groups, scimGroups] = await Promise.all([
         GroupMember.findAll({ where: { accountId } }),
         PermissionGroup.findAll(),
+        getScimGroupsByAccount([accountId]),
     ]);
 
-    const memberGroupIds = new Set(memberships.map((m) => m.groupId));
+    const memberGroupIds = new Set([...memberships.map((m) => m.groupId), ...(scimGroups.get(Number(accountId)) || [])]);
     return groups.filter((g) => memberGroupIds.has(g.id) || g.isDefault);
 };
 
